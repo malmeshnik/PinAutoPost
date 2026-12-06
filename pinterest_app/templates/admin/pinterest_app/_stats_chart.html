@@ -1,0 +1,115 @@
+{% load i18n l10n %}
+<section class="pap-card" data-pap-chart>
+    <div class="pap-section__head">
+        <h2>{% translate "By day" %}</h2>
+        <nav class="pap-chips pap-chips--sm">
+            {% for link in stats.chart_links %}
+            <a class="pap-chip{% if link.active %} pap-chip--active{% endif %}" href="{{ link.url }}">{{ link.label }}</a>
+            {% endfor %}
+        </nav>
+    </div>
+    {% with chart=stats.chart %}
+    {% if chart.has_data %}
+    <div class="pap-chart">
+        <div class="pap-chart__summary">
+            <span class="pap-chart__total">{{ chart.total }}</span>
+            <span class="pap-chart__meta">{{ chart.label }} {% translate "for the period" %}</span>
+            <span class="pap-chart__meta">{% translate "max" %} {{ chart.peak }} · {% translate "average" %} {{ chart.average }} {% translate "per day" %}</span>
+        </div>
+        {# Positions are preformatted strings; SVG needs "." as the decimal separator. #}
+        {% localize off %}
+        <div class="pap-chart__frame">
+            <div class="pap-chart__yaxis" aria-hidden="true">
+                {% for tick in chart.ticks %}<span style="top: {{ tick.top }}%">{{ tick.label }}</span>{% endfor %}
+            </div>
+            <div class="pap-chart__plot" tabindex="0" role="img" aria-label="{{ chart.label }} · {% translate 'By day' %}">
+                <svg viewBox="0 0 {{ chart.width }} {{ chart.height }}" preserveAspectRatio="none" aria-hidden="true">
+                    {% for tick in chart.ticks %}<line class="pap-chart__grid" x1="0" x2="{{ chart.width }}" y1="{{ tick.y }}" y2="{{ tick.y }}" vector-effect="non-scaling-stroke"/>{% endfor %}
+                    <path class="pap-chart__area" d="{{ chart.area }}"/>
+                    <path class="pap-chart__line" d="{{ chart.line }}" vector-effect="non-scaling-stroke"/>
+                </svg>
+                <div class="pap-chart__cross" hidden></div>
+                <div class="pap-chart__dot" hidden></div>
+                <div class="pap-chart__tip" hidden>
+                    <strong></strong>
+                    <span><i class="pap-chart__key"></i>{{ chart.label }}</span>
+                    <small></small>
+                </div>
+            </div>
+            <div class="pap-chart__xaxis" aria-hidden="true">
+                {% for label in chart.x_labels %}<span class="pap-chart__xlabel{% if label.edge %} pap-chart__xlabel--{{ label.edge }}{% endif %}" style="left: {{ label.left }}%">{{ label.date|date:"d.m" }}</span>{% endfor %}
+            </div>
+        </div>
+        <details class="pap-chart__table">
+            <summary>{% translate "Show as table" %}</summary>
+            <div class="pap-table-wrap">
+                <table class="pap-table">
+                    <thead><tr><th>{% translate "Date" %}</th><th class="pap-right">{{ chart.label }}</th></tr></thead>
+                    <tbody>
+                        {% for point in chart.points %}<tr data-x="{{ point.x }}" data-y="{{ point.y }}"><td>{{ point.date|date:"D, d.m.Y" }}</td><td class="pap-right pap-num">{{ point.value_text }}</td></tr>{% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </details>
+        {% endlocalize %}
+    </div>
+    <script>
+    (function () {
+        var root = document.currentScript.closest("[data-pap-chart]");
+        var plot = root.querySelector(".pap-chart__plot");
+        var rows = Array.prototype.slice.call(root.querySelectorAll(".pap-chart__table tbody tr"));
+        var cross = plot.querySelector(".pap-chart__cross");
+        var dot = plot.querySelector(".pap-chart__dot");
+        var tip = plot.querySelector(".pap-chart__tip");
+        var current = -1;
+
+        function show(index) {
+            if (!rows.length) return;
+            current = Math.min(Math.max(index, 0), rows.length - 1);
+            var row = rows[current];
+            var x = row.dataset.x;
+            cross.style.left = x + "%";
+            dot.style.left = x + "%";
+            dot.style.top = row.dataset.y + "%";
+            tip.style.left = x + "%";
+            tip.classList.toggle("pap-chart__tip--left", parseFloat(x) > 60);
+            tip.querySelector("strong").textContent = row.cells[1].textContent;
+            tip.querySelector("small").textContent = row.cells[0].textContent;
+            cross.hidden = dot.hidden = tip.hidden = false;
+        }
+
+        function hide() {
+            cross.hidden = dot.hidden = tip.hidden = true;
+        }
+
+        plot.addEventListener("pointermove", function (event) {
+            var box = plot.getBoundingClientRect();
+            var ratio = Math.min(Math.max((event.clientX - box.left) / box.width, 0), 1);
+            show(Math.round(ratio * (rows.length - 1)));
+        });
+        plot.addEventListener("pointerleave", function () {
+            if (document.activeElement !== plot) hide();
+        });
+        plot.addEventListener("focus", function () {
+            show(current < 0 ? rows.length - 1 : current);
+        });
+        plot.addEventListener("blur", hide);
+        plot.addEventListener("keydown", function (event) {
+            var moves = {ArrowLeft: -1, ArrowRight: 1, Home: -rows.length, End: rows.length};
+            if (event.key in moves) {
+                show((current < 0 ? rows.length - 1 : current) + moves[event.key]);
+                event.preventDefault();
+            } else if (event.key === "Escape") {
+                hide();
+            }
+        });
+    })();
+    </script>
+    {% else %}
+    <div class="pap-empty">
+        <span class="material-symbols-outlined">monitoring</span>
+        {% translate "No data for this period yet." %}
+    </div>
+    {% endif %}
+    {% endwith %}
+</section>

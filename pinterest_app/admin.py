@@ -9,6 +9,7 @@ from django.http import Http404, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.dateformat import format as format_date
 from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
 from django_celery_beat.models import (
@@ -24,10 +25,11 @@ from unfold.admin import ModelAdmin, TabularInline
 from unfold.decorators import display
 
 from .forms import PinPublishTaskAdminForm, PinterestAccountAdminForm
-from .analytics import refresh_account_stats, request_stats_refresh
+from .analytics import refresh_account_stats, refresh_pin_report, request_stats_refresh
+from .proxy_rotation import request_proxy_check
 from .models import AccountStatistics, PinterestAccount, PinterestBoard, PinPublishTask
 from .services import PinterestServiceError, fail_pending_task, replace_boards
-from .stats_dashboard import format_number, stats_detail_context, stats_overview_context
+from .stats_dashboard import resolve_period, stats_detail_context, stats_overview_context
 from .tasks import publish_pin_task, refresh_all_accounts_boards_task
 
 logger = logging.getLogger(__name__)
@@ -64,17 +66,17 @@ class PinterestBoardInline(TabularInline):
 @admin.register(PinterestAccount)
 class PinterestAccountAdmin(ModelAdmin):
     form = PinterestAccountAdminForm
-    list_display = ("name", "user", "is_active", "created_at", "statistics_link")
+    list_display = ("name", "user", "is_active", "proxy_status", "created_at", "statistics_link")
     list_filter = ("is_active", "user")
     search_fields = ("name", "user__username")
-    readonly_fields = ("webhook_url", "created_at", "updated_at")
+    readonly_fields = ("webhook_url", "proxy_status", "created_at", "updated_at")
     inlines = (PinterestBoardInline,)
-    actions = ("refresh_boards_action", "refresh_stats_action")
+    actions = ("refresh_boards_action", "refresh_stats_action", "check_proxy_action")
 
     def get_fields(self, request, obj=None):
         fields = ["name", "user", "proxy_type", "proxy", "cookies_input"]
         if obj is not None:
-            fields += ["is_active", "webhook_url", "created_at", "updated_at"]
+            fields += ["is_active", "proxy_status", "webhook_url", "created_at", "updated_at"]
         if not request.user.is_superuser:
             fields.remove("user")
         return fields
@@ -100,6 +102,48 @@ class PinterestAccountAdmin(ModelAdmin):
             '<a class="font-medium text-primary-600 dark:text-primary-500" href="{}">{}</a>',
             url,
             _("View"),
+        )
+
+    @display(description=_("Proxy status"))
+    def proxy_status(self, obj):
+        def when(value):
+            return format_date(timezone.localtime(value), "d.m.Y H:i")
+
+        if obj.proxy_error:
+            return format_html(
+                '<span class="text-red-600 dark:text-red-500" title="{}">✗ {}</span>',
+                obj.proxy_error,
+                _("Not working"),
+            )
+        if obj.proxy_checked_at is None:
+            return "—"
+        details = [f"{_('checked')} {when(obj.proxy_checked_at)}"]
+        if obj.proxy_replaced_at:
+            details.append(f"{_('replaced')} {when(obj.proxy_replaced_at)}")
+        label = " · ".join(filter(None, (obj.proxy_country, obj.proxy_ip))) or _("OK")
+        shared = obj.proxy_ip and (
+            PinterestAccount.objects.filter(proxy_ip=obj.proxy_ip).exclude(pk=obj.pk).count()
+        )
+        if shared:
+            return format_html(
+                '<span class="text-amber-600 dark:text-amber-500" title="{}">⚠ {} ({})</span>',
+                " · ".join(details),
+                label,
+                _("shared with %(count)s other account(s)") % {"count": shared},
+            )
+        return format_html(
+            '<span class="text-green-700 dark:text-green-500" title="{}">✓ {}</span>',
+            " · ".join(details),
+            label,
+        )
+
+    @admin.action(description=_("Check proxies (replace dead ones)"))
+    def check_proxy_action(self, request, queryset):
+        queued = sum(request_proxy_check(account, force=True) for account in queryset)
+        self.message_user(
+            request,
+            _("Proxy check started for {} account(s). Dead proxies are replaced with Proxyma ones.").format(queued),
+            messages.SUCCESS,
         )
 
     @admin.action(description=_("Refresh statistics for selected accounts"))
@@ -324,11 +368,11 @@ class AccountStatisticsAdmin(ModelAdmin):
                 _("Statistics refresh started for {} account(s). Reload the page in a few minutes.").format(queued),
                 messages.SUCCESS,
             )
-            return HttpResponseRedirect(request.path)
+            return HttpResponseRedirect(request.get_full_path())
         context = self._context(
             request,
             _("Account statistics"),
-            stats=stats_overview_context(self.get_queryset(request)),
+            stats=stats_overview_context(self.get_queryset(request), request.GET),
             can_refresh=self._can_refresh(request),
         )
         return TemplateResponse(request, "admin/pinterest_app/stats_overview.html", context)
@@ -343,12 +387,15 @@ class AccountStatisticsAdmin(ModelAdmin):
         if request.method == "POST":
             if not can_refresh:
                 raise PermissionDenied
-            self._refresh_now(request, account)
-            return HttpResponseRedirect(request.path)
+            if request.POST.get("action") == "pins":
+                self._load_pins(request, account)
+            else:
+                self._refresh_now(request, account)
+            return HttpResponseRedirect(request.get_full_path())
         context = self._context(
             request,
             _("Statistics: {}").format(account.name),
-            stats=stats_detail_context(account),
+            stats=stats_detail_context(account, request.GET),
             can_refresh=can_refresh,
         )
         return TemplateResponse(request, "admin/pinterest_app/stats_detail.html", context)
@@ -358,7 +405,7 @@ class AccountStatisticsAdmin(ModelAdmin):
         # Counts as the hourly refresh, so the next publication does not repeat it.
         PinterestAccount.objects.filter(pk=account.pk).update(stats_requested_at=timezone.now())
         try:
-            snapshot = refresh_account_stats(account)
+            days = refresh_account_stats(account)
         except PinterestServiceError as exc:
             self.message_user(
                 request, _("Could not load statistics: {}").format(exc.message), messages.ERROR
@@ -373,9 +420,28 @@ class AccountStatisticsAdmin(ModelAdmin):
         else:
             self.message_user(
                 request,
-                _("Statistics updated: {impressions} impressions, {saves} saves.").format(
-                    impressions=format_number(snapshot.impressions),
-                    saves=format_number(snapshot.saves),
-                ),
+                _("Statistics updated: {} days loaded.").format(days),
+                messages.SUCCESS,
+            )
+
+    def _load_pins(self, request, account):
+        period = resolve_period(request.GET)
+        try:
+            report = refresh_pin_report(account, period.start, period.end)
+        except PinterestServiceError as exc:
+            self.message_user(
+                request, _("Could not load pin statistics: {}").format(exc.message), messages.ERROR
+            )
+        except Exception:
+            logger.exception("Unexpected pin statistics error for account %s.", account.id)
+            self.message_user(
+                request,
+                _("Could not load statistics because of an unexpected error. See the server log."),
+                messages.ERROR,
+            )
+        else:
+            self.message_user(
+                request,
+                _("Pin statistics loaded: {} pins.").format(len(report.pins)),
                 messages.SUCCESS,
             )

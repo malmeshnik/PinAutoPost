@@ -17,12 +17,8 @@
             <a class="pap-back" href="{{ stats.overview_url }}"><span class="material-symbols-outlined">arrow_back</span>{% translate "All accounts" %}</a>
             <h1>{{ stats.account.name }}</h1>
             <p>
-                {% if stats.latest %}
-                {% blocktranslate with days=stats.period_days start=stats.latest.period_start|date:"j E" end=stats.latest.period_end|date:"j E Y" %}Last {{ days }} days · {{ start }} – {{ end }}{% endblocktranslate %}
-                · {% translate "updated" %} {{ stats.latest.created_at|date:"d.m.Y H:i" }}
-                {% else %}
-                {% translate "Statistics have not been loaded yet" %}
-                {% endif %}
+                {% translate "Added" %} {{ stats.account.created_at|date:"d.m.Y" }}
+                · {% if stats.account.stats_updated_at %}{% translate "statistics updated" %} {{ stats.account.stats_updated_at|date:"d.m.Y H:i" }}{% else %}{% translate "Statistics have not been loaded yet" %}{% endif %}
             </p>
         </div>
         <div class="pap-actions">
@@ -30,6 +26,7 @@
             {% if can_refresh %}
             <form method="post">
                 {% csrf_token %}
+                <input type="hidden" name="action" value="refresh">
                 <button type="submit" class="pap-btn" onclick="this.disabled=true;this.form.submit();this.lastChild.textContent=' {{ _("Loading…")|escapejs }}'"><span class="material-symbols-outlined">refresh</span>{% translate "Refresh now" %}</button>
             </form>
             {% endif %}
@@ -42,53 +39,64 @@
         <span>{% translate "The last refresh failed:" %} {{ stats.error }}</span>
     </div>
     {% endif %}
-    {% if stats.latest and not stats.latest.is_complete %}
-    <div class="pap-notice pap-notice--standalone">
-        <span class="material-symbols-outlined">hourglass_top</span>
-        <span>{% translate "Pinterest is still processing part of this data; the numbers may change." %}</span>
-    </div>
-    {% endif %}
 
-    <section class="pap-kpis" aria-label="{% translate 'Key metrics' %}">
+    {% include "admin/pinterest_app/_stats_period.html" %}
+
+    <section class="pap-kpis pap-kpis--5" aria-label="{% translate 'Key metrics' %}">
         {% for metric in stats.metrics %}
         <div class="pap-card pap-tile">
             <span class="pap-tile__label"><span class="material-symbols-outlined">{{ metric.icon }}</span>{{ metric.label }}</span>
             <span class="pap-tile__value">{{ metric.value }}</span>
             <span class="pap-tile__meta">
                 {% if metric.delta %}<span class="pap-delta pap-delta--{{ metric.delta.tone }}">{{ metric.delta.text }}</span><span>{% translate "vs previous period" %}</span>
-                {% elif stats.latest %}<span>{% translate "No data for the previous period" %}</span>
+                {% elif stats.has_data %}<span>{% translate "No data for the previous period" %}</span>
                 {% else %}<span>{% translate "No data yet" %}</span>{% endif %}
             </span>
         </div>
         {% endfor %}
     </section>
 
-    <section class="pap-card">
+    {% include "admin/pinterest_app/_stats_chart.html" %}
+
+    <section class="pap-card" id="pins">
         <div class="pap-section__head">
-            <h2>{% translate "History" %}</h2>
-            <small>{% blocktranslate with days=stats.period_days %}Each row is a {{ days }}-day total at the time of the refresh{% endblocktranslate %}</small>
+            <div>
+                <h2>{% translate "Top pins" %}</h2>
+                <small>{% if stats.report %}{% blocktranslate with time=stats.report.fetched_at|date:"d.m.Y H:i" count counter=stats.pins|length %}{{ counter }} pin · loaded {{ time }}{% plural %}{{ counter }} pins · loaded {{ time }}{% endblocktranslate %}{% else %}{% translate "Not loaded for this period yet" %}{% endif %}</small>
+            </div>
+            {% if can_refresh %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="pins">
+                <button type="submit" class="pap-btn pap-btn--ghost pap-btn--sm" onclick="this.disabled=true;this.form.submit();this.lastChild.textContent=' {{ _("Loading…")|escapejs }}'"><span class="material-symbols-outlined">download</span>{% if stats.report %}{% translate "Reload pins" %}{% else %}{% translate "Load pins for this period" %}{% endif %}</button>
+            </form>
+            {% endif %}
         </div>
-        {% if stats.history %}
+        {% if stats.pins %}
         <div class="pap-table-wrap">
-            <table class="pap-table">
+            <table class="pap-table pap-pins">
                 <thead>
                     <tr>
-                        <th>{% translate "Updated" %}</th>
-                        <th>{% translate "Period" %}</th>
-                        {% for metric in stats.metrics %}<th class="pap-right">{{ metric.label }}</th>{% endfor %}
+                        <th>{% translate "Pin" %}</th>
+                        <th><a class="pap-sort{% if stats.pin_sort == 'created_at' %} pap-sort--active{% endif %}" href="{{ stats.pin_sort_links.created_at.url }}">{% translate "Created" %}</a></th>
+                        {% for header in stats.pin_metric_headers %}
+                        <th class="pap-right"><a class="pap-sort{% if header.active %} pap-sort--active{% endif %}" href="{{ header.url }}">{{ header.label }}{% if header.active %} ↓{% endif %}</a></th>
+                        {% endfor %}
+                        <th class="pap-right"><a class="pap-sort{% if stats.pin_sort == 'engagement_rate' %} pap-sort--active{% endif %}" href="{{ stats.pin_sort_links.engagement_rate.url }}" title="{% translate 'Engagements divided by impressions' %}">{% translate "Engagement rate" %}{% if stats.pin_sort == 'engagement_rate' %} ↓{% endif %}</a></th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for row in stats.history %}
+                    {% for pin in stats.pins %}
                     <tr>
-                        <td class="pap-num">{{ row.snapshot.created_at|date:"d.m.Y H:i" }}</td>
-                        <td class="pap-num">{{ row.snapshot.period_start|date:"d.m" }} – {{ row.snapshot.period_end|date:"d.m.Y" }}</td>
-                        {% for metric in row.metrics %}
-                        <td class="pap-right">
-                            <span class="pap-cell-num">{{ metric.value }}</span>
-                            {% if metric.delta %} <span class="pap-delta pap-delta--{{ metric.delta.tone }}">{{ metric.delta.text }}</span>{% endif %}
+                        <td>
+                            <a class="pap-pin" href="{{ pin.url }}" target="_blank" rel="noopener noreferrer">
+                                {% if pin.image_url %}<img src="{{ pin.image_url }}" alt="" loading="lazy" referrerpolicy="no-referrer">{% else %}<span class="pap-pin__noimg material-symbols-outlined">image</span>{% endif %}
+                                <span>{{ pin.title|default:pin.pin_id|truncatechars:60 }}</span>
+                            </a>
                         </td>
-                        {% endfor %}
+                        <td class="pap-num">{{ pin.created_date|date:"d.m.Y"|default:"—" }}</td>
+                        {% for value in pin.values %}<td class="pap-right"><span class="pap-cell-num">{{ value }}</span></td>{% endfor %}
+                        <td class="pap-right pap-num">{{ pin.engagement_rate_text }}</td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -96,8 +104,8 @@
         </div>
         {% else %}
         <div class="pap-empty">
-            <span class="material-symbols-outlined">monitoring</span>
-            {% translate "No snapshots yet. They appear after the next publication or after pressing “Refresh now”." %}
+            <span class="material-symbols-outlined">push_pin</span>
+            {% if stats.report %}{% translate "Pinterest has no pin statistics for this period." %}{% else %}{% translate "Top pins are loaded automatically for the last 30 days. For another period press “Load pins for this period”." %}{% endif %}
         </div>
         {% endif %}
     </section>

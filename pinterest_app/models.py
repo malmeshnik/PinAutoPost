@@ -16,6 +16,17 @@ class PinterestAccount(models.Model):
     # Set when a statistics refresh is queued; limits refreshes to one per hour.
     stats_requested_at = models.DateTimeField(_("Statistics requested at"), blank=True, null=True, editable=False)
     stats_error = models.CharField(_("Statistics error"), max_length=255, blank=True, default="", editable=False)
+    stats_updated_at = models.DateTimeField(_("Statistics updated at"), blank=True, null=True, editable=False)
+    # Proxy health: set when a check starts (limits checks triggered by failed
+    # publishes), the last failure, and when the proxy was last replaced.
+    proxy_checked_at = models.DateTimeField(_("Proxy checked at"), blank=True, null=True, editable=False)
+    proxy_error = models.CharField(_("Proxy error"), max_length=255, blank=True, default="", editable=False)
+    proxy_replaced_at = models.DateTimeField(_("Proxy replaced at"), blank=True, null=True, editable=False)
+    # Exit IP seen by the last successful check: replacements avoid IPs that
+    # other accounts already use.
+    proxy_ip = models.CharField(_("Proxy IP"), max_length=64, blank=True, default="", editable=False)
+    # Country of that IP: a replacement proxy keeps it.
+    proxy_country = models.CharField(_("Proxy country"), max_length=2, blank=True, default="", editable=False)
     created_at = models.DateTimeField(_("Created at"), auto_now_add=True)
     updated_at = models.DateTimeField(_("Updated at"), auto_now=True)
 
@@ -115,34 +126,56 @@ class SystemAlertState(models.Model):
         return self.key
 
 
-class AccountStatsSnapshot(models.Model):
-    """Account totals over a rolling period, as Pinterest Analytics showed them."""
+class AccountDailyStats(models.Model):
+    """One day of account metrics, as the Pinterest Analytics daily chart shows them."""
 
     account = models.ForeignKey(
-        PinterestAccount, on_delete=models.CASCADE, related_name="stats_snapshots",
+        PinterestAccount, on_delete=models.CASCADE, related_name="daily_stats",
+        verbose_name=_("Account"),
+    )
+    date = models.DateField(_("Date"))
+    impressions = models.BigIntegerField(_("Impressions"), default=0)
+    engagements = models.BigIntegerField(_("Engagements"), default=0)
+    pin_clicks = models.BigIntegerField(_("Pin clicks"), default=0)
+    outbound_clicks = models.BigIntegerField(_("Outbound clicks"), default=0)
+    saves = models.BigIntegerField(_("Saves"), default=0)
+    # False while Pinterest is still computing the day; it is fetched again later.
+    is_final = models.BooleanField(_("Final"), default=True)
+    updated_at = models.DateTimeField(_("Updated at"), auto_now=True)
+
+    class Meta:
+        verbose_name = _("Daily statistics")
+        verbose_name_plural = _("Daily statistics")
+        ordering = ("account", "date")
+        constraints = [
+            models.UniqueConstraint(fields=("account", "date"), name="unique_account_daily_stats"),
+        ]
+
+    def __str__(self):
+        return f"{self.account.name} {self.date}"
+
+
+class PinStatsReport(models.Model):
+    """The best pins of an account for one period, with their metrics."""
+
+    account = models.ForeignKey(
+        PinterestAccount, on_delete=models.CASCADE, related_name="pin_reports",
         verbose_name=_("Account"),
     )
     period_start = models.DateField(_("Period start"))
     period_end = models.DateField(_("Period end"))
-    impressions = models.BigIntegerField(_("Impressions"), default=0)
-    engagements = models.BigIntegerField(_("Engagements"), default=0)
-    outbound_clicks = models.BigIntegerField(_("Outbound clicks"), default=0)
-    saves = models.BigIntegerField(_("Saves"), default=0)
-    # Change against the previous period of the same length, as a fraction
-    # (-0.24 means -24%). Empty when the previous period had no data.
-    impressions_delta = models.FloatField(_("Impressions change"), blank=True, null=True)
-    engagements_delta = models.FloatField(_("Engagements change"), blank=True, null=True)
-    outbound_clicks_delta = models.FloatField(_("Outbound clicks change"), blank=True, null=True)
-    saves_delta = models.FloatField(_("Saves change"), blank=True, null=True)
-    # False while Pinterest is still computing some of the metrics.
-    is_complete = models.BooleanField(_("Data complete"), default=True)
-    created_at = models.DateTimeField(_("Created at"), auto_now_add=True)
+    # [{"pin_id", "title", "image_url", "created_at", "impressions", ...}]
+    pins = models.JSONField(_("Pins"), default=list)
+    fetched_at = models.DateTimeField(_("Fetched at"), auto_now=True)
 
     class Meta:
-        verbose_name = _("Statistics snapshot")
-        verbose_name_plural = _("Statistics snapshots")
-        ordering = ("-created_at",)
-        indexes = [models.Index(fields=("account", "-created_at"), name="stats_account_created_idx")]
+        verbose_name = _("Pin statistics")
+        verbose_name_plural = _("Pin statistics")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("account", "period_start", "period_end"), name="unique_account_pin_report"
+            ),
+        ]
 
     def __str__(self):
         return f"{self.account.name} {self.period_start}..{self.period_end}"

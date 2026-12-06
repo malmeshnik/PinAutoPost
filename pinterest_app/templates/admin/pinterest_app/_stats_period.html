@@ -1,0 +1,24 @@
+{% load i18n %}
+<section class="pap-card pap-period" aria-label="{% translate 'Period' %}">
+    <nav class="pap-chips">
+        {% for choice in stats.period_choices %}
+        <a class="pap-chip{% if choice.active %} pap-chip--active{% endif %}" href="{{ choice.url }}">{{ choice.label }}</a>
+        {% endfor %}
+    </nav>
+    <form class="pap-range" method="get" action="{{ stats.base_url }}">
+        <label><span>{% translate "From" %}</span><input type="date" name="start" value="{{ stats.period.start|date:'Y-m-d' }}" required></label>
+        <label><span>{% translate "To" %}</span><input type="date" name="end" value="{{ stats.period.end|date:'Y-m-d' }}" required></label>
+        <button type="submit" class="pap-btn pap-btn--ghost pap-btn--sm">{% translate "Show" %}</button>
+    </form>
+    <div class="pap-period__label">
+        {{ stats.period.start|date:"d.m.Y" }} – {{ stats.period.end|date:"d.m.Y" }}
+        · {% blocktranslate count counter=stats.period.length %}{{ counter }} day{% plural %}{{ counter }} days{% endblocktranslate %}
+        <span class="pap-muted">· {% translate "compared with" %} {{ stats.period.prev_start|date:"d.m.Y" }} – {{ stats.period.prev_end|date:"d.m.Y" }}</span>
+    </div>
+</section>
+{% if stats.period.error %}
+<div class="pap-notice pap-notice--critical pap-notice--standalone">
+    <span class="material-symbols-outlined">error</span>
+    <span>{{ stats.period.error }} {% translate "Showing the last 30 days." %}</span>
+</div>
+{% endif %}

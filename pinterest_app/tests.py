@@ -1,4 +1,5 @@
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
+from django.urls import reverse
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django_celery_beat.models import (
@@ -32,7 +33,18 @@ from pinterest_app.services import (
     publish_pin_for_task,
     refresh_boards,
 )
-from pinterest_app.tasks import publish_pin_task, refresh_all_accounts_boards_task
+from pinterest_app.proxy_rotation import (
+    check_account_proxy,
+    proxyma_credentials,
+    request_proxy_check,
+    target_country,
+)
+from pinterest_app.services import describe_proxy_failure
+from pinterest_app.tasks import (
+    check_all_account_proxies_task,
+    publish_pin_task,
+    refresh_all_accounts_boards_task,
+)
 from rest_framework.test import APIClient
 from rest_framework import status
 from unittest.mock import Mock, patch
@@ -1444,41 +1456,100 @@ class PinPublishTaskTests(TestCase):
         self.assertEqual(task.error_json["error"], "publish_unknown")
 
 
-SUMMARY_RESPONSE = {
-    "data": {
-        "v3AnalyticsMetricsDeltasQuery": {
-            "__typename": "AnalyticsSummaryMetricsResponse",
-            "data": {
-                "numOfDays": 31,
-                "summaryMetrics": {
-                    "impressionFloat": 125731.0,
-                    "engagementFloat": 4779.0,
-                    "outboundClickFloat": 1.0,
-                    "saveFloat": 1439.0,
-                },
-                "deltas": {
-                    "impression": -0.2414,
-                    "engagement": -0.2481,
-                    "outboundClick": None,
-                    "save": -0.288,
-                },
-                "dateAvailability": {
-                    "impression": {"isRealtime": True, "summaryDataStatus": "READY"},
-                    "engagement": {"summaryDataStatus": "READY"},
-                    "outboundClick": {"summaryDataStatus": "READY"},
-                    "save": {"summaryDataStatus": "READY"},
-                },
-            },
-        }
-    }
-}
-
-
 def _json_response(payload, status_code=200):
     response = Mock()
     response.status_code = status_code
     response.json.return_value = payload
     return response
+
+
+def _daily_payload(key, days):
+    """days: [(date, value, status)]"""
+    return {
+        "data": {
+            "v3AnalyticsMetricsGraphqlQuery": {
+                "__typename": "V3AnalyticsMetricsGraphql",
+                "data": [
+                    {
+                        "key": "all",
+                        "series": {
+                            "dailyMetrics": [
+                                {
+                                    "dataStatus": status,
+                                    "date": day.isoformat(),
+                                    "metrics": {f"{key}Float": float(value)},
+                                }
+                                for day, value, status in days
+                            ]
+                        },
+                    }
+                ],
+            }
+        }
+    }
+
+
+def _top_pin(pin_id, impressions, saves=0, title="", created="Wed, 18 Feb 2026 18:54:56 +0000"):
+    return {
+        "metrics": {
+            "impressionFloat": float(impressions),
+            "engagementFloat": 2.0,
+            "pinClickFloat": 1.0,
+            "outboundClickFloat": 0.0,
+            "saveFloat": float(saves),
+        },
+        "pin": {
+            "entityId": pin_id,
+            "title": title,
+            "gridTitle": "",
+            "description": " ",
+            "createdAt": created,
+            "images_200x": {"url": f"https://i.pinimg.com/236x/{pin_id}.jpg"},
+        },
+    }
+
+
+def _top_pins_payload(**lists):
+    return {"data": {"v3AnalyticsTopPinsGraphqlQuery": {"data": lists}}}
+
+
+class AnalyticsPinterestMock:
+    """Answers the analytics requests by query name and requested metric."""
+
+    def __init__(self, daily_value=10, statuses=None, top_pins=None, errors=0):
+        self.daily_value = daily_value
+        self.statuses = statuses or {}
+        self.top_pins = top_pins or {}
+        self.errors_left = errors
+        self.graphql_bodies = []
+
+    def __call__(self, method, url, **kwargs):
+        import json as json_module
+        from datetime import date as date_cls, timedelta as td
+
+        if "UserResource" in url:
+            return _json_response({"client_context": {"user": {"id": "1099793308911756505"}}})
+        body = json_module.loads(kwargs["data"])
+        self.graphql_bodies.append((kwargs["headers"]["x-pinterest-graphql-name"], body))
+        if self.errors_left:
+            self.errors_left -= 1
+            return _json_response({"data": None, "errors": [{"message": "CLIENT GRAPHQL ERROR"}]})
+        variables = body["variables"]
+        if kwargs["headers"]["x-pinterest-graphql-name"].startswith("TopPins"):
+            sort = variables["sortByMetrics"][0]
+            key = {"IMPRESSION": "impression", "SAVE": "save"}.get(sort)
+            return _json_response(_top_pins_payload(**({key: self.top_pins.get(key, [])} if key else {})))
+        metric = variables["metricTypes"][0]
+        key = {"IMPRESSION": "impression", "ENGAGEMENT": "engagement", "PIN_CLICK": "pinClick",
+               "OUTBOUND_CLICK": "outboundClick", "SAVE": "save"}[metric]
+        start = date_cls.fromisoformat(variables["startDate"])
+        end = date_cls.fromisoformat(variables["endDate"])
+        days = []
+        day = start
+        while day <= end:
+            days.append((day, self.daily_value, self.statuses.get(day, "READY")))
+            day += td(days=1)
+        return _json_response(_daily_payload(key, days))
 
 
 class AccountStatsTests(TestCase):
@@ -1494,105 +1565,133 @@ class AccountStatsTests(TestCase):
             proxy="http://proxy.example.com:8080",
         )
 
-    def _session(self, *responses):
-        session = Mock()
-        session.request.side_effect = list(responses)
-        return session
-
-    def _refresh(self, session):
+    def _refresh(self, pinterest):
         from pinterest_app.analytics import refresh_account_stats
 
+        session = Mock()
+        session.request.side_effect = pinterest
         with patch(
             "pinterest_app.analytics.get_session_and_csrf",
             return_value=(session, "csrf", "www.pinterest.com"),
-        ):
-            return refresh_account_stats(self.account, today=self.today)
+        ), patch("pinterest_app.analytics.sleep"):
+            result = refresh_account_stats(self.account, today=self.today)
+        return result, session
 
     def test_period_and_variables_match_the_analytics_ui(self):
         from datetime import date
-        from pinterest_app.analytics import build_summary_variables, stats_period
+        from pinterest_app.analytics import build_variables, preset_period, stats_period
 
         start, end = stats_period(self.today)
         self.assertEqual((start, end), (date(2026, 10, 7), date(2026, 11, 6)))
-        variables = build_summary_variables("1121326144629908734", start, end)
+        self.assertEqual(preset_period(7, self.today), (date(2026, 10, 30), date(2026, 11, 6)))
+        variables = build_variables("1121326144629908734", start, end)
         self.assertEqual(variables["startTimestamp"], 1791331200)
         self.assertEqual(variables["endTimestamp"], 1794009599)
         self.assertEqual(variables["startDate"], "2026-10-07")
         self.assertEqual(variables["endDate"], "2026-11-06")
 
-    def test_parse_summary_response(self):
-        from pinterest_app.analytics import parse_summary_response
+    def test_parse_daily_series_skips_days_before_business_account(self):
+        from datetime import date
+        from pinterest_app.analytics import parse_daily_series
 
-        values = parse_summary_response(SUMMARY_RESPONSE)
-        self.assertEqual(values["impressions"], 125731)
-        self.assertEqual(values["engagements"], 4779)
-        self.assertEqual(values["outbound_clicks"], 1)
-        self.assertEqual(values["saves"], 1439)
-        self.assertAlmostEqual(values["impressions_delta"], -0.2414)
-        self.assertIsNone(values["outbound_clicks_delta"])
-        self.assertTrue(values["is_complete"])
-
-    def test_refresh_resolves_user_id_once_and_stores_snapshot(self):
-        import json as json_module
-
-        user_response = _json_response(
-            {"resource_response": {"data": {"id": "1121326144629908734"}}}
+        payload = _daily_payload(
+            "save",
+            [
+                (date(2026, 1, 1), 0, "BEFORE_BUSINESS_CREATED"),
+                (date(2026, 1, 2), 4, "READY"),
+                (date(2026, 1, 3), 2.6, "PARTIAL"),
+            ],
         )
-        session = self._session(user_response, _json_response(SUMMARY_RESPONSE))
-        snapshot = self._refresh(session)
-
-        self.account.refresh_from_db()
-        self.assertEqual(self.account.pinterest_user_id, "1121326144629908734")
-        self.assertEqual(snapshot.impressions, 125731)
-        self.assertEqual(str(snapshot.period_end), "2026-11-06")
-        graphql_call = session.request.call_args_list[1].kwargs
-        body = json_module.loads(graphql_call["data"])
-        self.assertEqual(body["variables"]["user"], "1121326144629908734")
-        self.assertEqual(graphql_call["headers"]["x-csrftoken"], "csrf")
-
-        # The id is cached: the next refresh makes only the analytics request.
-        session = self._session(_json_response(SUMMARY_RESPONSE))
-        self._refresh(session)
-        self.assertEqual(session.request.call_count, 1)
-        self.assertEqual(self.account.stats_snapshots.count(), 2)
-
-    def test_user_id_comes_from_the_logged_in_session(self):
-        user_response = _json_response(
-            {
-                "client_context": {"user": {"id": "1099793308911756505"}},
-                "resource_response": {"data": {"id": "999"}},
-            }
+        rows = parse_daily_series(payload["data"], "save")
+        self.assertEqual(
+            rows,
+            [
+                {"date": date(2026, 1, 2), "value": 4, "is_final": True},
+                {"date": date(2026, 1, 3), "value": 3, "is_final": False},
+            ],
         )
-        session = self._session(user_response, _json_response(SUMMARY_RESPONSE))
-        self._refresh(session)
 
+    def test_parse_top_pin_fields(self):
+        from pinterest_app.analytics import parse_top_pin
+
+        pin = parse_top_pin(_top_pin("111", 898, saves=3, title=""))
+        self.assertEqual(pin["pin_id"], "111")
+        self.assertEqual(pin["created_at"], "2026-02-18")
+        self.assertEqual(pin["impressions"], 898)
+        self.assertEqual(pin["saves"], 3)
+        self.assertEqual(pin["title"], "")  # a blank description is not a title
+        self.assertTrue(pin["image_url"].endswith("111.jpg"))
+        self.assertIsNone(parse_top_pin({"pin": {"entityId": "not-a-number"}}))
+
+    def test_first_refresh_loads_a_year_and_merges_top_pin_lists(self):
+        from pinterest_app.models import AccountDailyStats, PinStatsReport
+
+        pinterest = AnalyticsPinterestMock(
+            daily_value=10,
+            top_pins={
+                "impression": [_top_pin("1", 500), _top_pin("2", 300)],
+                "save": [_top_pin("3", 50, saves=40), _top_pin("1", 500)],
+            },
+        )
+        stored, session = self._refresh(pinterest)
+
+        self.assertEqual(stored, 366)
         self.account.refresh_from_db()
         self.assertEqual(self.account.pinterest_user_id, "1099793308911756505")
+        self.assertIsNotNone(self.account.stats_updated_at)
         session.cookies.set.assert_called_once_with(
             "csrftoken", "csrf", domain="analytics.pinterest.com", path="/"
         )
-        profile_call = session.request.call_args_list[0].kwargs
-        self.assertEqual(profile_call["headers"]["x-pinterest-pws-handler"], "www/[username].js")
+        daily = [body for name, body in pinterest.graphql_bodies if "TimeSeries" in name]
+        self.assertEqual(len(daily), 5)  # one request per metric
+        self.assertEqual(daily[0]["variables"]["startDate"], "2025-11-06")
+        self.assertEqual(daily[0]["variables"]["user"], "1099793308911756505")
+        day = AccountDailyStats.objects.get(account=self.account, date="2026-11-06")
+        self.assertEqual(
+            (day.impressions, day.engagements, day.pin_clicks, day.outbound_clicks, day.saves),
+            (10, 10, 10, 10, 10),
+        )
+        report = PinStatsReport.objects.get(account=self.account)
+        self.assertEqual([pin["pin_id"] for pin in report.pins], ["1", "2", "3"])
+        self.assertEqual(str(report.period_start), "2026-10-07")
+
+    def test_later_refresh_updates_recent_days_in_place(self):
+        from datetime import date
+        from pinterest_app.models import AccountDailyStats
+
+        self._refresh(AnalyticsPinterestMock(daily_value=10))
+        pinterest = AnalyticsPinterestMock(daily_value=25, statuses={date(2026, 11, 6): "PARTIAL"})
+        stored, _session = self._refresh(pinterest)
+
+        self.assertEqual(stored, 91)
+        daily = [body for name, body in pinterest.graphql_bodies if "TimeSeries" in name]
+        self.assertEqual(daily[0]["variables"]["startDate"], "2026-08-08")
+        self.assertEqual(AccountDailyStats.objects.filter(account=self.account).count(), 366)
+        latest = AccountDailyStats.objects.get(account=self.account, date="2026-11-06")
+        self.assertEqual(latest.impressions, 25)
+        self.assertFalse(latest.is_final)
+        old = AccountDailyStats.objects.get(account=self.account, date="2026-01-01")
+        self.assertEqual(old.impressions, 10)
+
+    def test_graphql_error_is_retried_once(self):
+        stored, _session = self._refresh(AnalyticsPinterestMock(errors=1))
+        self.assertEqual(stored, 366)
 
     def test_failed_refresh_records_error_without_deactivating(self):
         self.account.pinterest_user_id = "1"
         self.account.save()
-        session = self._session(
-            _json_response({"errors": [{"message": "PersistedQueryNotFound"}]})
-        )
         with self.assertRaises(PinterestServiceError):
-            self._refresh(session)
+            self._refresh(AnalyticsPinterestMock(errors=10))
 
         self.account.refresh_from_db()
         self.assertTrue(self.account.is_active)
         self.assertIn("query hash", self.account.stats_error)
-        self.assertFalse(self.account.stats_snapshots.exists())
+        self.assertFalse(self.account.daily_stats.exists())
 
     def test_successful_refresh_clears_previous_error(self):
-        self.account.pinterest_user_id = "1"
         self.account.stats_error = "old error"
         self.account.save()
-        self._refresh(self._session(_json_response(SUMMARY_RESPONSE)))
+        self._refresh(AnalyticsPinterestMock())
         self.account.refresh_from_db()
         self.assertEqual(self.account.stats_error, "")
 
@@ -1662,10 +1761,55 @@ class AccountStatsTests(TestCase):
         self.assertEqual(account.pinterest_user_id, "")
 
 
+class ChartAxisTests(TestCase):
+    def test_ticks_are_round_and_cover_the_peak(self):
+        from pinterest_app.stats_dashboard import _axis_ticks
+
+        self.assertEqual(_axis_ticks(0), [0, 1])
+        self.assertEqual(_axis_ticks(3), [0, 1, 2, 3])
+        self.assertEqual(_axis_ticks(99), [0, 25, 50, 75, 100])
+        self.assertEqual(_axis_ticks(48414), [0, 20000, 40000, 60000])
+
+    def test_labels_are_compact_on_a_large_axis(self):
+        from django.utils import translation
+        from pinterest_app.stats_dashboard import compact_number
+
+        self.assertEqual(compact_number(0, 60000), "0")
+        self.assertEqual(compact_number(2000, 3000), "2 000")
+        with translation.override("uk"):
+            self.assertEqual(compact_number(7500, 10000), "7,5 тис.")
+            self.assertEqual(compact_number(2_000_000, 3_000_000), "2 млн")
+
+
+class StatsPeriodTests(TestCase):
+    def test_presets_custom_ranges_and_previous_period(self):
+        from datetime import date
+        from pinterest_app.stats_dashboard import resolve_period
+
+        today = date(2026, 11, 8)
+        period = resolve_period({}, today)
+        self.assertEqual((period.start, period.end, period.length), (date(2026, 10, 7), date(2026, 11, 6), 31))
+        self.assertEqual((period.prev_start, period.prev_end), (date(2026, 9, 6), date(2026, 10, 6)))
+        self.assertEqual(resolve_period({"period": "7"}, today).length, 8)
+        # Unknown presets fall back to 30 days.
+        self.assertEqual(resolve_period({"period": "13"}, today).key, "30")
+
+        custom = resolve_period({"start": "2026-10-01", "end": "2026-12-31"}, today)
+        self.assertEqual((custom.start, custom.end, custom.key), (date(2026, 10, 1), date(2026, 11, 6), "custom"))
+        self.assertEqual(custom.query, "start=2026-10-01&end=2026-11-06")
+        long = resolve_period({"start": "2020-01-01", "end": "2026-11-06"}, today)
+        self.assertEqual(long.length, 366)
+
+        wrong = resolve_period({"start": "2026-11-05", "end": "2026-11-01"}, today)
+        self.assertEqual(wrong.key, "30")
+        self.assertTrue(wrong.error)
+        self.assertTrue(resolve_period({"start": "yesterday"}, today).error)
+
+
 class AccountStatsAdminTests(TestCase):
     def setUp(self):
-        from datetime import date
-        from pinterest_app.models import AccountStatsSnapshot
+        from pinterest_app.analytics import stats_period
+        from pinterest_app.models import AccountDailyStats, PinStatsReport
 
         self.admin_user = User.objects.create_superuser(username="stats-admin", password="pw")
         self.owner = User.objects.create_user(username="owner", password="pw", is_staff=True)
@@ -1676,41 +1820,107 @@ class AccountStatsAdminTests(TestCase):
         self.foreign = PinterestAccount.objects.create(
             user=self.other, name="foreign", cookies=[], proxy="http://p:1"
         )
-        for account, impressions, delta in (
-            (self.account, 1000, 0.25),
-            (self.foreign, 3000, -0.5),
-        ):
-            AccountStatsSnapshot.objects.create(
-                account=account,
-                period_start=date(2026, 10, 7),
-                period_end=date(2026, 11, 6),
-                impressions=impressions,
-                engagements=10,
-                outbound_clicks=0,
-                saves=5,
-                impressions_delta=delta,
-            )
+        self.start, self.end = stats_period()
+        rows = []
+        # 31 days of the current period and 31 of the previous one.
+        for offset in range(62):
+            day = self.end - timedelta(days=offset)
+            current = offset < 31
+            rows.append(AccountDailyStats(
+                account=self.account, date=day,
+                impressions=10 if current else 8, saves=1, engagements=2,
+            ))
+            rows.append(AccountDailyStats(
+                account=self.foreign, date=day,
+                impressions=100 if current else 200, saves=0, engagements=5,
+            ))
+        AccountDailyStats.objects.bulk_create(rows)
+        PinStatsReport.objects.create(
+            account=self.account, period_start=self.start, period_end=self.end,
+            pins=[
+                {"pin_id": "1", "title": "Most seen", "image_url": "", "created_at": "2026-01-01",
+                 "impressions": 900, "engagements": 9, "pin_clicks": 1, "outbound_clicks": 0, "saves": 1},
+                {"pin_id": "2", "title": "Most saved", "image_url": "", "created_at": "2026-02-01",
+                 "impressions": 100, "engagements": 50, "pin_clicks": 5, "outbound_clicks": 1, "saves": 30},
+            ],
+        )
 
-    def _url(self, account=None):
+    def _url(self, account=None, query=""):
         from django.urls import reverse
 
         if account is None:
-            return reverse("admin:pinterest_app_accountstatistics_changelist")
-        return reverse("admin:pinterest_app_accountstatistics_change", args=[account.pk])
+            url = reverse("admin:pinterest_app_accountstatistics_changelist")
+        else:
+            url = reverse("admin:pinterest_app_accountstatistics_change", args=[account.pk])
+        return f"{url}?{query}" if query else url
 
-    def test_overview_shows_totals_for_all_accounts(self):
+    def _client(self, user=None):
         client = Client()
-        client.force_login(self.admin_user)
-        response = client.get(self._url())
+        client.force_login(user or self.admin_user)
+        return client
+
+    def test_overview_totals_deltas_and_default_sort(self):
+        response = self._client().get(self._url())
 
         self.assertEqual(response.status_code, 200)
         stats = response.context["stats"]
         self.assertEqual([row["account"].name for row in stats["rows"]], ["foreign", "mine"])
         impressions = stats["totals"][0]
-        self.assertEqual(impressions["value"], "4 000")
-        # Previous periods: 1000 / 1.25 + 3000 / 0.5 = 6800 -> 4000 / 6800 - 1.
-        self.assertEqual(impressions["delta"]["text"], "-41.2%")
-        self.assertContains(response, self._url(self.account))
+        self.assertEqual(impressions["value"], "3 410")  # 31 * (100 + 10)
+        # 3410 now against 31 * (200 + 8) = 6448 before.
+        self.assertEqual(impressions["delta"]["text"], "-47.1%")
+        # An account without a full previous period hides the total change.
+        from pinterest_app.models import AccountDailyStats
+        AccountDailyStats.objects.filter(account=self.foreign, date__lt=self.start).delete()
+        stats = self._client().get(self._url()).context["stats"]
+        self.assertIsNone(stats["totals"][0]["delta"])
+        self.assertEqual(stats["rows"][1]["metrics"][0]["delta"]["text"], "+25%")
+        self.assertEqual(stats["rows"][1]["metrics"][0]["delta"]["text"], "+25%")
+        self.assertEqual(len(stats["chart"]["points"]), 31)
+        self.assertContains(response, self.account.created_at.strftime("%d.%m.%Y"))
+        self.assertContains(response, self._url(self.account, "period=30"))
+
+    def test_overview_period_and_sorting(self):
+        client = self._client()
+        week = client.get(self._url(query="period=7")).context["stats"]
+        self.assertEqual(week["totals"][0]["value"], "880")  # 8 days * 110
+        by_name = client.get(self._url(query="sort=name")).context["stats"]
+        self.assertEqual([row["account"].name for row in by_name["rows"]], ["foreign", "mine"])
+        by_saves = client.get(self._url(query="sort=-saves")).context["stats"]
+        self.assertEqual(by_saves["rows"][0]["account"].name, "mine")
+        old = client.get(self._url(query="start=2020-01-01&end=2020-01-31")).context["stats"]
+        self.assertEqual(old["totals"][0]["value"], "—")
+        self.assertFalse(old["chart"]["has_data"])
+
+    def test_detail_page_shows_metrics_chart_and_sorted_pins(self):
+        import re
+        from django.utils import translation
+
+        client = self._client()
+        response = client.get(self._url(self.account))
+        self.assertEqual(response.status_code, 200)
+        stats = response.context["stats"]
+        self.assertEqual(stats["metrics"][0]["value"], "310")
+        self.assertEqual(stats["metrics"][0]["delta"]["text"], "+25%")
+        self.assertEqual([pin["pin_id"] for pin in stats["pins"]], ["1", "2"])
+        self.assertContains(response, "https://www.pinterest.com/pin/2/")
+        # Chart coordinates use "." even in languages with a decimal comma.
+        with translation.override("ru"):
+            ru = client.get(self._url(self.account), HTTP_ACCEPT_LANGUAGE="ru").content.decode()
+        lines = re.findall(r'<path class="pap-chart__line" d="([^"]+)"', ru)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].count("L"), 30)
+        self.assertNotRegex(lines[0], r"\d,\d")
+        self.assertFalse(re.findall(r'(?:top|left): \d+,\d|data-[xy]="\d+,\d', ru))
+        self.assertEqual(len(re.findall(r'<tr data-x="', ru)), 31)
+
+        by_saves = client.get(self._url(self.account, "pin_sort=saves")).context["stats"]
+        self.assertEqual([pin["pin_id"] for pin in by_saves["pins"]], ["2", "1"])
+        by_rate = client.get(self._url(self.account, "pin_sort=engagement_rate")).context["stats"]
+        self.assertEqual(by_rate["pins"][0]["engagement_rate_text"], "50.0%")
+
+        other_period = client.get(self._url(self.account, "period=7")).context["stats"]
+        self.assertIsNone(other_period["report"])
 
     def test_staff_user_sees_only_own_accounts(self):
         from django.contrib.auth.models import Permission
@@ -1718,55 +1928,54 @@ class AccountStatsAdminTests(TestCase):
         self.owner.user_permissions.add(
             Permission.objects.get(codename="view_pinterestaccount")
         )
-        client = Client()
-        client.force_login(self.owner)
+        client = self._client(self.owner)
         response = client.get(self._url())
         self.assertEqual(
             [row["account"].name for row in response.context["stats"]["rows"]], ["mine"]
         )
+        self.assertEqual(response.context["stats"]["totals"][0]["value"], "310")
         self.assertEqual(client.get(self._url(self.foreign)).status_code, 404)
-        # View permission alone does not allow queuing a refresh.
+        # View permission alone does not allow loading data from Pinterest.
         self.assertEqual(client.post(self._url(self.account)).status_code, 403)
 
     def test_user_without_account_permission_is_denied(self):
-        client = Client()
-        client.force_login(self.owner)
-        self.assertEqual(client.get(self._url()).status_code, 403)
+        self.assertEqual(self._client(self.owner).get(self._url()).status_code, 403)
 
-    def test_detail_page_and_manual_refresh(self):
-        client = Client()
-        client.force_login(self.admin_user)
-        url = self._url(self.account)
-        response = client.get(url)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context["stats"]["metrics"][0]["delta"]["text"], "+25%")
-        self.assertEqual(len(response.context["stats"]["history"]), 1)
-
-        snapshot = self.account.stats_snapshots.get()
-        with patch("pinterest_app.admin.refresh_account_stats", return_value=snapshot) as refresh_mock:
-            response = client.post(url, follow=True)
+    def test_manual_refresh_runs_immediately(self):
+        with patch("pinterest_app.admin.refresh_account_stats", return_value=91) as refresh_mock:
+            response = self._client().post(
+                self._url(self.account, "period=7"), {"action": "refresh"}, follow=True
+            )
         refresh_mock.assert_called_once_with(self.account)
-        self.assertContains(response, "1 000")
+        self.assertEqual(response.context["stats"]["period"].key, "7")
+        self.assertContains(response, "91")
         self.account.refresh_from_db()
-        # A manual refresh counts as the hourly one.
         self.assertIsNotNone(self.account.stats_requested_at)
 
     def test_manual_refresh_shows_pinterest_error(self):
-        client = Client()
-        client.force_login(self.admin_user)
         with patch(
             "pinterest_app.admin.refresh_account_stats",
             side_effect=PinterestServiceError("api_error", "Pinterest Analytics returned HTTP 418."),
         ):
-            response = client.post(self._url(self.account), follow=True)
+            response = self._client().post(self._url(self.account), follow=True)
         self.assertContains(response, "Pinterest Analytics returned HTTP 418.")
+
+    def test_load_pins_for_selected_period(self):
+        from datetime import date
+        from pinterest_app.models import PinStatsReport
+
+        report = PinStatsReport(pins=[{"pin_id": "5"}])
+        with patch("pinterest_app.admin.refresh_pin_report", return_value=report) as load_mock:
+            response = self._client().post(
+                self._url(self.account, "start=2026-01-01&end=2026-01-31"), {"action": "pins"}
+            )
+        self.assertEqual(response.status_code, 302)
+        load_mock.assert_called_once_with(self.account, date(2026, 1, 1), date(2026, 1, 31))
 
     def test_refresh_all_queues_active_accounts(self):
         PinterestAccount.objects.filter(pk=self.foreign.pk).update(is_active=False)
-        client = Client()
-        client.force_login(self.admin_user)
         with patch("pinterest_app.admin.request_stats_refresh", return_value=True) as request_mock:
-            response = client.post(self._url())
+            response = self._client().post(self._url())
         self.assertEqual(response.status_code, 302)
         self.assertEqual([c.args[0] for c in request_mock.call_args_list], [self.account])
         self.assertTrue(request_mock.call_args.kwargs["force"])
@@ -1774,17 +1983,362 @@ class AccountStatsAdminTests(TestCase):
     def test_account_list_links_to_statistics(self):
         from django.urls import reverse
 
-        client = Client()
-        client.force_login(self.admin_user)
-        response = client.get(reverse("admin:pinterest_app_pinterestaccount_changelist"))
+        response = self._client().get(reverse("admin:pinterest_app_pinterestaccount_changelist"))
         self.assertContains(response, self._url(self.account))
 
     def test_main_dashboard_shows_statistics_tile(self):
         from django.urls import reverse
 
-        client = Client()
-        client.force_login(self.admin_user)
-        response = client.get(reverse("admin:index"))
-        self.assertEqual(
-            response.context["dashboard"]["statistics"]["impressions"], "4 000"
+        response = self._client().get(reverse("admin:index"))
+        self.assertEqual(response.context["dashboard"]["statistics"]["impressions"], "3 410")
+
+
+def _port_of(proxy):
+    return int(proxy.rsplit(":", 1)[1])
+
+
+@override_settings(PROXYMA_API_KEY="", PROXYMA_PACKAGE_KEY="")
+class ProxyRotationTests(TestCase):
+    PROXYMA = "http://ILMZ42x23:secretpw@proxy.proxyma.io:10000"
+
+    def setUp(self):
+        self.user = User.objects.create_user(username="proxyowner", password="password")
+        self.account = PinterestAccount.objects.create(
+            user=self.user,
+            name="deadproxy",
+            cookies=[{"name": "test", "value": "1"}],
+            proxy="http://user:pass@10.0.0.1:8000",
         )
+        for target, attribute, value in (
+            ("sleep", None, None),
+            ("send_telegram_alert", "alert", None),
+            ("ip_country", "ip_country", "US"),
+            ("proxy_host_country", "host_country", ""),
+        ):
+            patcher = patch(f"pinterest_app.proxy_rotation.{target}", return_value=value)
+            mock = patcher.start()
+            self.addCleanup(patcher.stop)
+            if attribute:
+                setattr(self, attribute, mock)
+
+    def _account(self, name, proxy=None, **fields):
+        return PinterestAccount.objects.create(
+            user=self.user, name=name, cookies=[{"name": "t", "value": "1"}],
+            proxy=proxy or self.PROXYMA, **fields
+        )
+
+    def _donor(self, proxy=None, **fields):
+        return self._account("donor", proxy, **fields)
+
+    @staticmethod
+    def _exit_ip(same_ip=False, auth_failing=(), dead_ports=()):
+        """Every Proxyma port exits from its own IP (or all from one with same_ip)."""
+        def fake(proxy, timeout=5):
+            if any(part in proxy for part in auth_failing):
+                raise PinterestServiceError("proxy_error", describe_proxy_failure("HTTP 407"))
+            if "proxyma" not in proxy or _port_of(proxy) in dead_ports:
+                raise PinterestServiceError("proxy_error", "Час очікування відповіді проксі вичерпано.")
+            return "203.0.113.7" if same_ip else f"203.0.113.{_port_of(proxy) - 9999}"
+
+        return fake
+
+    def _check(self, account=None, **exit_ip):
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", side_effect=self._exit_ip(**exit_ip)), \
+                patch("pinterest_app.monitoring.send_telegram_alert", return_value=True):
+            result = check_account_proxy(account or self.account)
+        (account or self.account).refresh_from_db()
+        return result
+
+    def test_proxyma_credentials_strip_login_options(self):
+        credentials = proxyma_credentials(
+            "proxy.proxyma.io:10003:ILMZ42x23_c_US_s_old1:secret@pw", source="x"
+        )
+        self.assertEqual(credentials.login, "ILMZ42x23")
+        self.assertEqual(credentials.password, "secret@pw")
+        self.assertEqual(credentials.port, 10003)
+        self.assertEqual(credentials.candidate_ports()[:2], [10000, 10001])
+        self.assertEqual(
+            credentials.proxy_url(10005), "http://ILMZ42x23:secret%40pw@proxy.proxyma.io:10005"
+        )
+        self.assertIsNone(proxyma_credentials("http://u:p@10.0.0.1:8000"))
+        self.assertIsNone(proxyma_credentials("http://u:p@evilproxyma.io:10000"))
+        self.assertIsNone(proxyma_credentials("not a proxy"))
+
+    def test_working_proxy_is_kept(self):
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", return_value="198.51.100.1"):
+            result = check_account_proxy(self.account)
+
+        self.account.refresh_from_db()
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(self.account.proxy, "http://user:pass@10.0.0.1:8000")
+        self.assertEqual(self.account.proxy_error, "")
+        self.assertEqual(self.account.proxy_ip, "198.51.100.1")
+        self.alert.assert_not_called()
+
+    def test_a_working_check_remembers_the_country(self):
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", return_value="198.51.100.1"):
+            check_account_proxy(self.account)
+            check_account_proxy(self.account)
+
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.proxy_country, "US")
+        self.ip_country.assert_called_once_with("198.51.100.1")
+
+    def test_dead_proxy_gets_a_free_port_of_a_list(self):
+        self._donor(proxy_ip="203.0.113.1")  # port 10000
+        result = self._check()
+
+        self.assertEqual(result.status, "replaced")
+        self.assertEqual(self.account.proxy, "http://ILMZ42x23:secretpw@proxy.proxyma.io:10001")
+        self.assertEqual(self.account.proxy_ip, "203.0.113.2")
+        self.assertIsNotNone(self.account.proxy_replaced_at)
+        self.assertIn("port 10001", result.message)
+        self.alert.assert_called_once()
+        self.assertNotIn("secretpw", self.alert.call_args.args[0])
+
+    def test_ports_and_ips_of_other_accounts_are_skipped(self):
+        self._donor(proxy_ip="203.0.113.1")  # port 10000
+        self._account("other", "http://ZZZ:pw@proxy.proxyma.io:10000", proxy_ip="203.0.113.2")
+        result = self._check()
+
+        self.assertEqual(result.status, "replaced")
+        # 10000 is taken; 10001 exits from the IP of "other": 10002 is free.
+        self.assertTrue(self.account.proxy.endswith(":10002"))
+        self.assertEqual(self.account.proxy_ip, "203.0.113.3")
+
+    def test_a_list_is_given_up_after_dead_ports(self):
+        self._donor()
+        exit_ip = Mock(side_effect=self._exit_ip(dead_ports=range(10001, 10100)))
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", exit_ip), \
+                patch("pinterest_app.monitoring.send_telegram_alert", return_value=True):
+            result = check_account_proxy(self.account)
+
+        self.assertEqual(result.status, "dead")
+        # Two checks of the old proxy, then three dead ports of the list.
+        self.assertEqual(exit_ip.call_count, 5)
+
+    def test_rejected_credentials_are_not_retried_on_other_ports(self):
+        self._donor()
+        exit_ip = Mock(side_effect=self._exit_ip(auth_failing=("ILMZ42x23",)))
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", exit_ip), \
+                patch("pinterest_app.monitoring.send_telegram_alert", return_value=True):
+            result = check_account_proxy(self.account)
+
+        self.assertEqual(result.status, "dead")
+        self.assertEqual(exit_ip.call_count, 3)
+
+    def test_without_proxyma_credentials_the_proxy_stays_and_the_error_is_stored(self):
+        result = self._check()
+
+        self.assertEqual(result.status, "dead")
+        self.assertEqual(self.account.proxy, "http://user:pass@10.0.0.1:8000")
+        self.assertIn("PROXYMA_API_KEY", self.account.proxy_error)
+
+    @override_settings(PROXY_AUTO_REPLACE=False)
+    def test_auto_replace_can_be_disabled(self):
+        self._donor()
+        result = self._check()
+
+        self.assertEqual(result.status, "dead")
+        self.assertEqual(self.account.proxy, "http://user:pass@10.0.0.1:8000")
+
+    def test_proxy_edited_during_the_check_is_not_overwritten(self):
+        self._donor()
+
+        def exit_ip(proxy, timeout=5):
+            if "proxyma" in proxy:
+                PinterestAccount.objects.filter(pk=self.account.pk).update(
+                    proxy="http://new:manual@10.0.0.2:8000"
+                )
+                return "203.0.113.50"
+            raise PinterestServiceError("proxy_error", "timeout")
+
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", side_effect=exit_ip):
+            result = check_account_proxy(self.account)
+
+        self.assertEqual(result.status, "changed")
+        self.assertEqual(self.account.proxy, "http://new:manual@10.0.0.2:8000")
+
+    def test_the_target_country_follows_the_old_proxy(self):
+        cases = (("US", "", "US"), ("GB", "", "GB"), ("DE", "", "GB"), ("BR", "", "US"), ("", "GB", "GB"))
+        for stored, host, expected in cases:
+            self.account.proxy_country = stored
+            self.host_country.return_value = host
+            with self.subTest(stored=stored, host=host):
+                self.assertEqual(target_country(self.account), expected)
+        with override_settings(PROXYMA_COUNTRIES=[]):
+            self.account.proxy_country = "BR"
+            self.assertEqual(target_country(self.account), "BR")
+
+    def test_another_country_is_the_last_resort(self):
+        self.account.proxy_country = "GB"
+        self.account.save()
+        self._donor()
+        exit_ip = Mock(side_effect=self._exit_ip())
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", exit_ip):
+            result = check_account_proxy(self.account)
+
+        self.account.refresh_from_db()
+        self.assertEqual(result.status, "replaced")
+        self.assertIn("country US instead of GB", result.message)
+        self.assertEqual(self.account.proxy_country, "US")
+        self.assertIn("замість GB", self.alert.call_args.args[0])
+        # The US list is given up after two US ports.
+        self.assertEqual(exit_ip.call_count, 4)
+
+    @override_settings(PROXYMA_API_KEY="api-key-1", PROXYMA_API_URL="https://api.proxyma.test")
+    def test_the_api_list_of_the_country_is_used_when_stored_lists_are_elsewhere(self):
+        self.account.proxy_country = "GB"
+        self.account.save()
+        self._donor()  # a US list
+        lists = [{"List name": "PinterestAgent-US", "List id": 1}]
+        created = []
+
+        def fake_request(method, url, **kwargs):
+            self.assertEqual(kwargs["headers"]["api-key"], "api-key-1")
+            path = url.removeprefix("https://api.proxyma.test")
+            if path == "/api/reseller/get/packages":
+                return _json_response({"result": {"status": 200, "data": [
+                    {"package_key": "old1", "status": "expired"},
+                    {"package_key": "pk1", "status": "active"},
+                ]}})
+            if path == "/api/reseller/get/lists":
+                self.assertEqual(kwargs["params"], {"package_key": "pk1"})
+                return _json_response({"status": 200, "data": list(lists)})
+            if path == "/api/reseller/create/proxy":
+                created.append(kwargs["json"])
+                lists.append({"List name": "pinautopost-gb", "List id": 7})
+                return _json_response({"result": {"status": 200}})
+            if path == "/api/reseller/get/proxy":
+                self.assertEqual(kwargs["params"]["list_id"], 7)
+                return _json_response({"result": {"status": 200, "data": [
+                    "gblogin:gbpw@proxy.proxyma.io:10000", "gblogin:gbpw@proxy.proxyma.io:10001",
+                ]}})
+            raise AssertionError(path)
+
+        def exit_ip(proxy, timeout=5):
+            if "gblogin" in proxy:
+                return f"198.51.100.{_port_of(proxy) - 9999}"
+            return self._exit_ip()(proxy, timeout)
+
+        self.ip_country.side_effect = lambda ip: "GB" if ip.startswith("198.51.100.") else "US"
+        with patch("pinterest_app.proxy_rotation.requests.request", side_effect=fake_request), \
+                patch("pinterest_app.proxy_rotation.proxy_exit_ip", side_effect=exit_ip):
+            result = check_account_proxy(self.account)
+            self.assertEqual(len(created), 1)
+            # The list exists now: a second account reuses it on the next port.
+            second = self._account("second", "http://user:pass@10.0.0.9:8000", proxy_country="GB")
+            check_account_proxy(second)
+
+        self.account.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(result.status, "replaced")
+        self.assertEqual(self.account.proxy, "http://gblogin:gbpw@proxy.proxyma.io:10000")
+        self.assertEqual(self.account.proxy_country, "GB")
+        self.assertEqual(second.proxy, "http://gblogin:gbpw@proxy.proxyma.io:10001")
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["list_name"], "pinautopost-gb")
+        self.assertEqual(created[0]["country_code"], "GB")
+        self.assertEqual(created[0]["rotation_period"], 86400)
+
+    @override_settings(PROXYMA_API_KEY="api-key-1", PROXYMA_API_URL="https://api.proxyma.test")
+    def test_the_api_is_not_called_when_a_stored_list_has_a_free_ip(self):
+        self._donor()
+        with patch("pinterest_app.proxy_rotation.requests.request") as request:
+            result = self._check()
+
+        self.assertEqual(result.status, "replaced")
+        request.assert_not_called()
+
+    def test_a_shared_ip_is_never_given_unless_allowed(self):
+        self._donor(proxy_ip="203.0.113.7")
+        result = self._check(same_ip=True)
+        self.assertEqual(result.status, "dead")
+        self.assertIn("якого ще немає в інших акаунтів", result.message)
+
+        with override_settings(PROXY_ALLOW_SHARED_IP=True):
+            result = self._check(same_ip=True)
+        self.assertEqual(result.status, "replaced")
+        self.assertIn("IP shared with donor", result.message)
+
+    def test_a_younger_account_on_a_shared_ip_moves_to_a_free_port(self):
+        older = self._account("older")
+        younger = self._account("younger")
+        self.assertEqual(self._check(older).status, "ok")
+        result = self._check(younger)
+
+        self.assertEqual(result.status, "replaced")
+        self.assertTrue(younger.proxy.endswith(":10001"))
+        self.assertEqual(older.proxy_ip, "203.0.113.1")
+        self.assertEqual(younger.proxy_ip, "203.0.113.2")
+        self.assertIn("уже використовує акаунт older", self.alert.call_args.args[0])
+
+    def test_a_shared_working_proxy_stays_when_there_is_no_free_ip(self):
+        older = self._account("older")
+        younger = self._account("younger")
+        self._check(older, same_ip=True)
+        with patch("pinterest_app.proxy_rotation.proxy_exit_ip", side_effect=self._exit_ip(same_ip=True)), \
+                patch("pinterest_app.monitoring.send_telegram_alert", return_value=True) as alert:
+            result = check_account_proxy(younger)
+
+        younger.refresh_from_db()
+        self.assertEqual(result.status, "shared")
+        self.assertEqual(younger.proxy, self.PROXYMA)
+        self.assertIn("older", alert.call_args.args[0])
+
+        admin_user = User.objects.create_superuser("root", "root@example.com", "password")
+        client = Client()
+        client.force_login(admin_user)
+        response = client.get(reverse("admin:pinterest_app_pinterestaccount_changelist"))
+        self.assertContains(response, "⚠ US · 203.0.113.7", count=2)
+
+    def test_failed_publish_with_proxy_error_requests_a_check_once_per_throttle(self):
+        PinterestBoard.objects.create(account=self.account, board_id="1", name="B", url="/b/")
+        task = PinPublishTask.objects.create(
+            account=self.account, image_url="https://image.example/i.jpg", board_id="1"
+        )
+        with patch(
+            "pinterest_app.services.check_proxy",
+            side_effect=PinterestServiceError("proxy_error", "timeout"),
+        ), patch("pinterest_app.services.sleep"), patch(
+            "pinterest_app.proxy_rotation._enqueue_check"
+        ) as enqueue, self.captureOnCommitCallbacks(execute=True):
+            publish_pin_for_task(task)
+
+        enqueue.assert_called_once_with(self.account.pk)
+        self.assertFalse(request_proxy_check(self.account))
+        self.assertTrue(request_proxy_check(self.account, force=True))
+
+    def test_scheduled_check_covers_active_accounts(self):
+        self.account.is_active = False
+        self.account.save()
+        donor = self._donor()
+        with patch("pinterest_app.proxy_rotation.check_account_proxy") as check:
+            check_all_account_proxies_task.run()
+
+        self.assertEqual([c.args[0] for c in check.call_args_list], [donor])
+
+    def test_admin_action_queues_checks(self):
+        admin_user = User.objects.create_superuser("root", "root@example.com", "password")
+        client = Client()
+        client.force_login(admin_user)
+        with patch("pinterest_app.proxy_rotation._enqueue_check") as enqueue, \
+                self.captureOnCommitCallbacks(execute=True):
+            response = client.post(
+                reverse("admin:pinterest_app_pinterestaccount_changelist"),
+                {"action": "check_proxy_action", "_selected_action": [self.account.pk]},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        enqueue.assert_called_once_with(self.account.pk)
+
+    def test_account_list_shows_the_proxy_status(self):
+        PinterestAccount.objects.filter(pk=self.account.pk).update(
+            proxy_checked_at=timezone.now(), proxy_error="Проксі не відповідає"
+        )
+        admin_user = User.objects.create_superuser("root", "root@example.com", "password")
+        client = Client()
+        client.force_login(admin_user)
+        response = client.get(reverse("admin:pinterest_app_pinterestaccount_changelist"))
+
+        self.assertContains(response, "Проксі не відповідає")

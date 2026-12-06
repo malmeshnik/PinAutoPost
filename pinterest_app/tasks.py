@@ -73,6 +73,34 @@ def refresh_all_accounts_stats_task():
 
 
 @shared_task(ignore_result=True)
+def check_account_proxy_task(account_id):
+    """Checks one account proxy and replaces it with a Proxyma one when it is dead."""
+    from .proxy_rotation import check_account_proxy
+
+    try:
+        account = PinterestAccount.objects.get(id=account_id)
+    except PinterestAccount.DoesNotExist:
+        logger.warning("Proxy check skipped: account %s was not found.", account_id)
+        return
+    try:
+        check_account_proxy(account)
+    except Exception:
+        logger.exception("Unexpected proxy check error for account %s.", account_id)
+
+
+@shared_task(ignore_result=True)
+def check_all_account_proxies_task():
+    """Scheduled by Celery beat: finds dead proxies before a publish runs into them."""
+    from .proxy_rotation import check_account_proxy
+
+    for account in PinterestAccount.objects.filter(is_active=True).order_by("id"):
+        try:
+            check_account_proxy(account)
+        except Exception:
+            logger.exception("Unexpected proxy check error for account %s.", account.id)
+
+
+@shared_task(ignore_result=True)
 def record_beat_heartbeat_task():
     """Scheduled by Celery beat every minute; the monitor checks its freshness."""
     try:

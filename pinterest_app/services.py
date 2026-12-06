@@ -94,6 +94,15 @@ def describe_proxy_failure(error):
 
 
 def check_proxy(proxy_url, timeout=5):
+    proxy_exit_ip(proxy_url, timeout=timeout)
+    return True
+
+
+def proxy_exit_ip(proxy_url, timeout=5):
+    """
+    Returns the public IP the proxy exits from ("" if the answer had none).
+    Raises PinterestServiceError("proxy_error") when the proxy does not work.
+    """
     try:
         response = curl_requests.get(
             "https://api.ipify.org?format=json",
@@ -108,7 +117,11 @@ def check_proxy(proxy_url, timeout=5):
             "proxy_error", message
         ) from None
     if response.status_code == 200:
-        return True
+        try:
+            ip = response.json().get("ip")
+        except Exception:
+            ip = None
+        return ip if isinstance(ip, str) else ""
     if response.status_code == 407:
         message = describe_proxy_failure("HTTP 407")
     else:
@@ -609,7 +622,18 @@ def publish_pin_for_task(task, deadline=None):
     task.refresh_from_db()
     if task.status == "SUCCESS":
         _request_stats_refresh(account)
+    elif (task.error_json or {}).get("error") == "proxy_error":
+        _request_proxy_check(account)
     return task
+
+
+def _request_proxy_check(account):
+    from .proxy_rotation import request_proxy_check
+
+    try:
+        request_proxy_check(account)
+    except Exception:
+        logger.warning("Could not request a proxy check for account %s.", account.id)
 
 
 def _request_stats_refresh(account):

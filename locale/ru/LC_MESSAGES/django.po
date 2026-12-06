@@ -647,3 +647,171 @@ msgstr "Обновить все"
 
 msgid "Loading…"
 msgstr "Загрузка…"
+
+msgid "Statistics updated at"
+msgstr "Статистика обновлена"
+
+msgid "Date"
+msgstr "Дата"
+
+msgid "Pin clicks"
+msgstr "Клики на пин"
+
+msgid "Final"
+msgstr "Окончательные"
+
+msgid "Daily statistics"
+msgstr "Статистика по дням"
+
+msgid "Pins"
+msgstr "Пины"
+
+msgid "Fetched at"
+msgstr "Загружено"
+
+msgid "Pin statistics"
+msgstr "Статистика пинов"
+
+msgid "Enter the dates as YYYY-MM-DD."
+msgstr "Введите даты в формате ГГГГ-ММ-ДД."
+
+msgid "The start date must not be after the end date."
+msgstr "Дата начала не может быть позже даты конца."
+
+msgid "%(days)s d"
+msgstr "%(days)s дн."
+
+msgid "Statistics updated: {} days loaded."
+msgstr "Статистика обновлена: загружено дней — {}."
+
+msgid "Could not load pin statistics: {}"
+msgstr "Не удалось загрузить статистику пинов: {}"
+
+msgid "Pin statistics loaded: {} pins."
+msgstr "Статистика пинов загружена: пинов — {}."
+
+msgid "From"
+msgstr "С"
+
+msgid "To"
+msgstr "По"
+
+msgid "Show"
+msgstr "Показать"
+
+msgid "compared with"
+msgstr "сравнение с"
+
+msgid "Showing the last 30 days."
+msgstr "Показаны последние 30 дней."
+
+msgid "By day"
+msgstr "По дням"
+
+msgid "max"
+msgstr "макс."
+
+msgid "No data for this period yet."
+msgstr "За этот период данных пока нет."
+
+msgid "%(loaded)s of %(total)s accounts have data for this period"
+msgstr "Данные за период есть у %(loaded)s из %(total)s аккаунтов"
+
+msgid "Added"
+msgstr "Добавлен"
+
+msgid "statistics updated"
+msgstr "статистика обновлена"
+
+msgid "Top pins"
+msgstr "Лучшие пины"
+
+msgid "Not loaded for this period yet"
+msgstr "За этот период ещё не загружены"
+
+msgid "Reload pins"
+msgstr "Обновить пины"
+
+msgid "Load pins for this period"
+msgstr "Загрузить пины за этот период"
+
+msgid "Created"
+msgstr "Создан"
+
+msgid "Engagements divided by impressions"
+msgstr "Вовлечённость, делённая на показы"
+
+msgid "Engagement rate"
+msgstr "Уровень вовлечённости"
+
+msgid "Pinterest has no pin statistics for this period."
+msgstr "У Pinterest нет статистики пинов за этот период."
+
+msgid "Top pins are loaded automatically for the last 30 days. For another period press “Load pins for this period”."
+msgstr "Лучшие пины загружаются автоматически за последние 30 дней. Для другого периода нажмите «Загрузить пины за этот период»."
+
+msgid "%(counter)s day"
+msgid_plural "%(counter)s days"
+msgstr[0] "%(counter)s день"
+msgstr[1] "%(counter)s дня"
+msgstr[2] "%(counter)s дней"
+
+msgid "%(counter)s pin · loaded %(time)s"
+msgid_plural "%(counter)s pins · loaded %(time)s"
+msgstr[0] "%(counter)s пин · загружено %(time)s"
+msgstr[1] "%(counter)s пина · загружено %(time)s"
+msgstr[2] "%(counter)s пинов · загружено %(time)s"
+
+msgid "Proxy checked at"
+msgstr "Прокси проверен"
+
+msgid "Proxy error"
+msgstr "Ошибка прокси"
+
+msgid "Proxy replaced at"
+msgstr "Прокси заменён"
+
+msgid "Proxy status"
+msgstr "Статус прокси"
+
+msgid "Not working"
+msgstr "Не работает"
+
+msgid "checked"
+msgstr "проверен"
+
+msgid "replaced"
+msgstr "заменён"
+
+msgid "Check proxies (replace dead ones)"
+msgstr "Проверить прокси (заменить нерабочие)"
+
+msgid "Proxy check started for {} account(s). Dead proxies are replaced with Proxyma ones."
+msgstr "Проверка прокси запущена для аккаунтов: {}. Нерабочие прокси будут заменены на Proxyma."
+
+msgid "Proxy IP"
+msgstr "IP прокси"
+
+msgid "Proxy country"
+msgstr "Страна прокси"
+
+msgid "shared with %(count)s other account(s)"
+msgstr "общий ещё с %(count)s аккаунт(ами)"
+
+msgid "%(value)sK"
+msgstr "%(value)s тыс."
+
+msgid "%(value)sM"
+msgstr "%(value)s млн"
+
+msgid "for the period"
+msgstr "за период"
+
+msgid "average"
+msgstr "в среднем"
+
+msgid "per day"
+msgstr "в день"
+
+msgid "Show as table"
+msgstr "Показать таблицей"

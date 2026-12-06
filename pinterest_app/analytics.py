@@ -3,54 +3,89 @@ Account statistics from Pinterest Analytics (analytics.pinterest.com).
 
 The analytics site talks to a GraphQL endpoint with persisted queries: the
 request names a stored query by its hash and only passes variables, so the
-fields of the answer are fixed by the hash. The summary query below is the
-"topline metrics" block of the Overview page: totals for the period and their
-change against the previous period of the same length.
+fields of the answer are fixed by the hash. Two queries of the Overview page
+are used:
+
+- the daily chart ("PinPerformanceSection ... TimeSeries"): one metric per
+  request, one value per day. Days are stored, so totals for any period and
+  the change against the previous period are computed locally;
+- the top pins list ("TopPins"): the best pins of a period with their metrics.
+
+The hashes change when Pinterest rebuilds its frontend; they can be replaced
+through settings without a code change (see README).
 """
 import json
 import logging
-from datetime import datetime, time as dt_time, timedelta, timezone as dt_timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone as dt_timezone
+from email.utils import parsedate_to_datetime
+from time import sleep
 
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import AccountStatsSnapshot, PinterestAccount
+from .models import AccountDailyStats, PinStatsReport, PinterestAccount
 from .services import PinterestServiceError, describe_proxy_failure, get_session_and_csrf
 
 logger = logging.getLogger(__name__)
 
 ANALYTICS_GRAPHQL_URL = "https://analytics.pinterest.com/_/graphql/"
-SUMMARY_QUERY_NAME = "TitleWithDataAvailabilityDisclaimerWithDataCoreToplineMetricsQuery"
-STATS_PERIOD_DAYS = 30
-# Pinterest finalizes daily data with a delay; its own "last 30 days" view
-# ends two days before today.
+TIMESERIES_QUERY_NAME = "PinPerformanceSectionWithData_CorePrimaryTimeSeriesQuery"
+TOP_PINS_QUERY_NAME = "TopPinsWithCoreDataQuery"
+
+# Pinterest finalizes daily data with a delay; its own "last N days" views
+# end two days before today.
 STATS_DATA_LAG_DAYS = 2
+DEFAULT_PERIOD_DAYS = 30
+# History loaded the first time (Pinterest keeps about a year) and on later
+# refreshes (recent days are still being corrected by Pinterest).
+INITIAL_HISTORY_DAYS = 365
+REFRESH_HISTORY_DAYS = 90
+MAX_PERIOD_DAYS = 366
+TOP_PINS_LIMIT = 50
 STATS_REFRESH_INTERVAL = timedelta(hours=1)
 REQUEST_TIMEOUT_SECONDS = 30
 
-# Pinterest response key -> snapshot field.
+# (Pinterest metric type, response key, model field)
 METRICS = (
-    ("impression", "impressions"),
-    ("engagement", "engagements"),
-    ("outboundClick", "outbound_clicks"),
-    ("save", "saves"),
+    ("IMPRESSION", "impression", "impressions"),
+    ("ENGAGEMENT", "engagement", "engagements"),
+    ("PIN_CLICK", "pinClick", "pin_clicks"),
+    ("OUTBOUND_CLICK", "outboundClick", "outbound_clicks"),
+    ("SAVE", "save", "saves"),
 )
+METRIC_FIELDS = tuple(field for _type, _key, field in METRICS)
+
+
+def utc_today():
+    return timezone.now().astimezone(dt_timezone.utc).date()
+
+
+def latest_data_date(today=None):
+    """The last day whose numbers Pinterest shows in its own period views."""
+    return (today or utc_today()) - timedelta(days=STATS_DATA_LAG_DAYS)
+
+
+def preset_period(days, today=None):
+    """
+    (start, end) of a "last N days" period, inclusive. Like the analytics UI,
+    the period starts N days before its last day.
+    """
+    end = latest_data_date(today)
+    return end - timedelta(days=days), end
 
 
 def stats_period(today=None):
-    """Returns (start, end) dates of the "last 30 days" period, inclusive."""
-    today = today or timezone.now().astimezone(dt_timezone.utc).date()
-    end = today - timedelta(days=STATS_DATA_LAG_DAYS)
-    return end - timedelta(days=STATS_PERIOD_DAYS), end
+    return preset_period(DEFAULT_PERIOD_DAYS, today)
 
 
 def _utc_timestamp(day, at):
     return int(datetime.combine(day, at, tzinfo=dt_timezone.utc).timestamp())
 
 
-def build_summary_variables(user_id, start, end):
+def build_variables(user_id, start, end):
+    """Filters shared by the analytics queries: all content, all audiences."""
     return {
         "user": user_id,
         "startDate": start.isoformat(),
@@ -66,7 +101,6 @@ def build_summary_variables(user_id, start, end):
         "fromOwnedContent": "2",
         "includeCurated": "0",
         "boardIds": None,
-        "metricTypes": ["IMPRESSION", "ENGAGEMENT", "OUTBOUND_CLICK", "SAVE"],
         "ages": "all",
         "genders": "all",
         "productGroupIds": None,
@@ -75,7 +109,7 @@ def build_summary_variables(user_id, start, end):
     }
 
 
-def _post(session, url, **kwargs):
+def _request(session, url, **kwargs):
     try:
         return session.request(**kwargs, url=url, timeout=REQUEST_TIMEOUT_SECONDS)
     except Exception as exc:
@@ -96,7 +130,7 @@ def fetch_pinterest_user_id(session, csrf_token, base_url, username):
     the fallback.
     """
     data = {"options": {"username": username, "field_set_key": "profile"}, "context": {}}
-    response = _post(
+    response = _request(
         session,
         f"https://{base_url}/resource/UserResource/get/",
         method="GET",
@@ -132,25 +166,40 @@ def fetch_pinterest_user_id(session, csrf_token, base_url, username):
     return str(user_id)
 
 
-def fetch_summary_metrics(session, csrf_token, user_id, start, end):
-    body = {
-        "queryHash": settings.PINTEREST_ANALYTICS_SUMMARY_QUERY_HASH,
-        "variables": build_summary_variables(user_id, start, end),
-    }
-    response = _post(
+GRAPHQL_ATTEMPTS = 2
+GRAPHQL_RETRY_PAUSE_SECONDS = 2
+
+
+def _graphql(session, csrf_token, user_id, name, query_hash, variables):
+    """
+    Runs a persisted query. Pinterest occasionally answers a valid query with
+    a GraphQL error, so an error answer is retried once before it is reported.
+    """
+    for attempt in range(1, GRAPHQL_ATTEMPTS + 1):
+        try:
+            return _graphql_once(session, csrf_token, user_id, name, query_hash, variables)
+        except PinterestServiceError as exc:
+            if exc.code != "api_error" or attempt == GRAPHQL_ATTEMPTS:
+                raise
+            logger.info("Retrying the %s query after: %s", name, exc.message)
+            sleep(GRAPHQL_RETRY_PAUSE_SECONDS)
+
+
+def _graphql_once(session, csrf_token, user_id, name, query_hash, variables):
+    response = _request(
         session,
         ANALYTICS_GRAPHQL_URL,
         method="POST",
-        data=json.dumps(body),
+        data=json.dumps({"queryHash": query_hash, "variables": variables}),
         headers={
             "content-type": "application/json",
             "accept": "application/json",
             "x-csrftoken": csrf_token,
             "x-requested-with": "XMLHttpRequest",
             "x-pinterest-appstate": "active",
-            "x-pinterest-graphql-name": SUMMARY_QUERY_NAME,
+            "x-pinterest-graphql-name": name,
             "x-pinterest-pws-handler": "analytics/overview.js",
-            "x-pinterest-source-url": f"/overview/?actingBusinessId={user_id}&aggregation=last30d",
+            "x-pinterest-source-url": f"/overview/?actingBusinessId={user_id}",
             "origin": "https://analytics.pinterest.com",
             "referer": "https://analytics.pinterest.com/",
         },
@@ -163,35 +212,14 @@ def fetch_summary_metrics(session, csrf_token, user_id, start, end):
     if response.status_code != 200:
         code = "proxy_error" if response.status_code >= 500 else "api_error"
         raise PinterestServiceError(code, f"Pinterest Analytics returned HTTP {response.status_code}.")
-    return parse_summary_response(_json(response))
-
-
-def parse_summary_response(payload):
-    """Turns the GraphQL answer into snapshot field values."""
-    if isinstance(payload, dict) and payload.get("errors"):
+    payload = _json(response)
+    if not isinstance(payload, dict) or payload.get("errors") or not isinstance(payload.get("data"), dict):
         # A changed query hash shows up here (Pinterest updated its frontend).
         raise PinterestServiceError(
             "api_error",
-            "Pinterest Analytics rejected the query. The query hash may be outdated.",
+            f"Pinterest Analytics rejected the {name} query. The query hash may be outdated.",
         )
-    try:
-        data = payload["data"]["v3AnalyticsMetricsDeltasQuery"]["data"]
-        summary = data["summaryMetrics"]
-    except (KeyError, TypeError):
-        raise PinterestServiceError("api_error", "Pinterest Analytics returned no statistics.") from None
-    if not isinstance(summary, dict):
-        raise PinterestServiceError("api_error", "Pinterest Analytics returned no statistics.")
-
-    deltas = data.get("deltas") if isinstance(data.get("deltas"), dict) else {}
-    availability = data.get("dateAvailability") if isinstance(data.get("dateAvailability"), dict) else {}
-    values = {"is_complete": True}
-    for key, field in METRICS:
-        values[field] = _to_int(summary.get(f"{key}Float"))
-        values[f"{field}_delta"] = _to_float(deltas.get(key))
-        status = (availability.get(key) or {}).get("summaryDataStatus")
-        if status is not None and status != "READY":
-            values["is_complete"] = False
-    return values
+    return payload["data"]
 
 
 def _to_int(value):
@@ -200,48 +228,241 @@ def _to_int(value):
     return int(round(value))
 
 
-def _to_float(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def fetch_daily_metrics(session, csrf_token, user_id, start, end):
+    """
+    Returns {date: {"impressions": .., ..., "is_final": bool}} for the days of
+    the period that Pinterest has data for (days before the account became a
+    business account are left out).
+    """
+    days = {}
+    for metric_type, key, field in METRICS:
+        variables = build_variables(user_id, start, end)
+        variables.update(
+            {
+                "metricTypes": [metric_type],
+                "splitField": "NO_SPLIT",
+                "useDailyBuckets": True,
+                "useHourlyBuckets": False,
+                "shouldFetch": True,
+                "downstream": None,
+                "publishTypes": None,
+            }
+        )
+        data = _graphql(
+            session, csrf_token, user_id, TIMESERIES_QUERY_NAME,
+            settings.PINTEREST_ANALYTICS_TIMESERIES_QUERY_HASH, variables,
+        )
+        for day in parse_daily_series(data, key):
+            values = days.setdefault(
+                day["date"], {**{f: 0 for f in METRIC_FIELDS}, "is_final": True}
+            )
+            values[field] = day["value"]
+            values["is_final"] = values["is_final"] and day["is_final"]
+    return days
+
+
+def parse_daily_series(data, key):
+    try:
+        series = data["v3AnalyticsMetricsGraphqlQuery"]["data"]
+    except (KeyError, TypeError):
+        raise PinterestServiceError("api_error", "Pinterest Analytics returned no daily statistics.") from None
+    if not isinstance(series, list):
+        raise PinterestServiceError("api_error", "Pinterest Analytics returned no daily statistics.")
+    rows = []
+    for item in series:
+        if not isinstance(item, dict) or item.get("key") not in (None, "all"):
+            continue
+        for day in ((item.get("series") or {}).get("dailyMetrics") or []):
+            status = day.get("dataStatus")
+            if status == "BEFORE_BUSINESS_CREATED":
+                continue
+            try:
+                day_date = date.fromisoformat(day["date"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            metrics = day.get("metrics") or {}
+            rows.append(
+                {
+                    "date": day_date,
+                    "value": _to_int(metrics.get(f"{key}Float")),
+                    "is_final": status == "READY",
+                }
+            )
+    return rows
+
+
+def fetch_top_pins(session, csrf_token, user_id, start, end, limit=TOP_PINS_LIMIT):
+    """
+    The best pins of the period. Pinterest sorts by one metric per request,
+    so the top list of every metric is requested and the lists are merged:
+    a pin that is best by saves but not by impressions is kept too. Sorted by
+    impressions.
+    """
+    metric_types = [metric_type for metric_type, _key, _field in METRICS]
+    pins = {}
+    for metric_type in metric_types:
+        variables = build_variables(user_id, start, end)
+        variables.update(
+            {
+                "metricTypes": metric_types,
+                "sortByMetrics": [metric_type],
+                "numOfPins": limit,
+                "createdInLastNDays": None,
+                "isImpression": True,
+                "isEngagement": True,
+                "isPinClick": True,
+                "isOutboundClick": True,
+                "isSave": True,
+                "isQuartile95PercentView": False,
+                "isVideo10sView": False,
+                "isVideoAvgWatchTime": False,
+                "isVideoMrcView": False,
+                "isVideoV50WatchTime": False,
+                "eligibleForL2InterestUpsell": False,
+            }
+        )
+        data = _graphql(
+            session, csrf_token, user_id, TOP_PINS_QUERY_NAME,
+            settings.PINTEREST_ANALYTICS_TOP_PINS_QUERY_HASH, variables,
+        )
+        for pin in parse_top_pins(data):
+            pins.setdefault(pin["pin_id"], pin)
+    return sorted(pins.values(), key=lambda p: (-p["impressions"], -p["saves"]))
+
+
+def parse_top_pins(data):
+    """Pins of every top list in the answer (one list per sort metric)."""
+    try:
+        lists = data["v3AnalyticsTopPinsGraphqlQuery"]["data"]
+    except (KeyError, TypeError):
+        raise PinterestServiceError("api_error", "Pinterest Analytics returned no pin statistics.") from None
+    if not isinstance(lists, dict):
+        return []
+    pins = []
+    for _type, key, _field in METRICS:
+        for item in lists.get(key) or []:
+            pin = parse_top_pin(item)
+            if pin:
+                pins.append(pin)
+    return pins
+
+
+def parse_top_pin(item):
+    if not isinstance(item, dict) or not isinstance(item.get("pin"), dict):
         return None
-    return float(value)
+    pin = item["pin"]
+    pin_id = str(pin.get("entityId") or "")
+    if not pin_id.isdigit():
+        return None
+    metrics = item.get("metrics") or {}
+    title = (pin.get("title") or pin.get("gridTitle") or pin.get("description") or "").strip()
+    created_at = ""
+    try:
+        created_at = parsedate_to_datetime(pin["createdAt"]).date().isoformat()
+    except (KeyError, TypeError, ValueError, IndexError):
+        pass
+    image = pin.get("images_200x") or pin.get("images_474x") or pin.get("images_70x") or {}
+    values = {field: _to_int(metrics.get(f"{key}Float")) for _type, key, field in METRICS}
+    return {
+        "pin_id": pin_id,
+        "title": title[:200],
+        "image_url": image.get("url", "") if isinstance(image, dict) else "",
+        "created_at": created_at,
+        **values,
+    }
+
+
+def _open_session(account):
+    session, csrf_token, base_url = get_session_and_csrf(account)
+    # Exported csrftoken cookies are usually bound to www.pinterest.com and
+    # are not sent to the analytics subdomain, which then answers
+    # 403 "No CSRF cookie".
+    session.cookies.set("csrftoken", csrf_token, domain="analytics.pinterest.com", path="/")
+    if not account.pinterest_user_id:
+        try:
+            account.pinterest_user_id = fetch_pinterest_user_id(
+                session, csrf_token, base_url, account.name
+            )
+        except Exception:
+            session.close()
+            raise
+        PinterestAccount.objects.filter(pk=account.pk).update(
+            pinterest_user_id=account.pinterest_user_id
+        )
+    return session, csrf_token
+
+
+def _record_failure(account, exc):
+    # Statistics are informational: a failure never deactivates the account.
+    PinterestAccount.objects.filter(pk=account.pk).update(stats_error=exc.message[:255])
+    logger.warning(
+        "Statistics refresh failed for account %s (%s): %s", account.id, exc.code, exc.message
+    )
+
+
+def store_daily_metrics(account, days):
+    rows = [AccountDailyStats(account=account, date=day, **values) for day, values in days.items()]
+    AccountDailyStats.objects.bulk_create(
+        rows,
+        update_conflicts=True,
+        unique_fields=("account", "date"),
+        update_fields=(*METRIC_FIELDS, "is_final", "updated_at"),
+    )
+    return len(rows)
+
+
+def store_pin_report(account, start, end, pins):
+    report, _created = PinStatsReport.objects.update_or_create(
+        account=account, period_start=start, period_end=end, defaults={"pins": pins}
+    )
+    return report
 
 
 def refresh_account_stats(account, today=None):
-    """Loads the current statistics and stores them as a new snapshot."""
-    start, end = stats_period(today)
+    """
+    Loads the daily statistics (a year the first time, then the recent
+    months) and the top pins of the default period. Returns the number of
+    stored days.
+    """
+    end = latest_data_date(today)
+    has_history = AccountDailyStats.objects.filter(account=account).exists()
+    start = end - timedelta(days=REFRESH_HISTORY_DAYS if has_history else INITIAL_HISTORY_DAYS)
+    pin_start, pin_end = stats_period(today)
     try:
-        session, csrf_token, base_url = get_session_and_csrf(account)
-        # Exported csrftoken cookies are usually bound to www.pinterest.com and
-        # are not sent to the analytics subdomain, which then answers
-        # 403 "No CSRF cookie".
-        session.cookies.set(
-            "csrftoken", csrf_token, domain="analytics.pinterest.com", path="/"
-        )
+        session, csrf_token = _open_session(account)
         try:
-            if not account.pinterest_user_id:
-                account.pinterest_user_id = fetch_pinterest_user_id(
-                    session, csrf_token, base_url, account.name
-                )
-                PinterestAccount.objects.filter(pk=account.pk).update(
-                    pinterest_user_id=account.pinterest_user_id
-                )
-            values = fetch_summary_metrics(
-                session, csrf_token, account.pinterest_user_id, start, end
-            )
+            days = fetch_daily_metrics(session, csrf_token, account.pinterest_user_id, start, end)
+            pins = fetch_top_pins(session, csrf_token, account.pinterest_user_id, pin_start, pin_end)
         finally:
             session.close()
     except PinterestServiceError as exc:
-        # Statistics are informational: a failure never deactivates the account.
-        PinterestAccount.objects.filter(pk=account.pk).update(stats_error=exc.message[:255])
-        logger.warning("Statistics refresh failed for account %s (%s): %s", account.id, exc.code, exc.message)
+        _record_failure(account, exc)
         raise
 
-    snapshot = AccountStatsSnapshot.objects.create(
-        account=account, period_start=start, period_end=end, **values
-    )
-    PinterestAccount.objects.filter(pk=account.pk).update(stats_error="")
-    logger.info("Stored statistics snapshot %s for account %s.", snapshot.id, account.id)
-    return snapshot
+    with transaction.atomic():
+        stored = store_daily_metrics(account, days)
+        store_pin_report(account, pin_start, pin_end, pins)
+        PinterestAccount.objects.filter(pk=account.pk).update(
+            stats_error="", stats_updated_at=timezone.now()
+        )
+    logger.info("Stored %s days and %s top pins for account %s.", stored, len(pins), account.id)
+    return stored
+
+
+def refresh_pin_report(account, start, end):
+    """Loads the top pins of any period on demand."""
+    try:
+        session, csrf_token = _open_session(account)
+        try:
+            pins = fetch_top_pins(session, csrf_token, account.pinterest_user_id, start, end)
+        finally:
+            session.close()
+    except PinterestServiceError as exc:
+        logger.warning(
+            "Pin statistics request failed for account %s (%s): %s", account.id, exc.code, exc.message
+        )
+        raise
+    return store_pin_report(account, start, end, pins)
 
 
 def request_stats_refresh(account, force=False):

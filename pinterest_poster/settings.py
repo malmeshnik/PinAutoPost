@@ -143,16 +143,47 @@ REST_FRAMEWORK = {
     },
 }
 
-# Persisted GraphQL query of the analytics "topline metrics" block. When
-# Pinterest updates its frontend the hash may change: copy the new one from
-# the browser (DevTools -> Network -> analytics.pinterest.com/_/graphql/).
-PINTEREST_ANALYTICS_SUMMARY_QUERY_HASH = os.getenv(
-    'PINTEREST_ANALYTICS_SUMMARY_QUERY_HASH',
-    'd8f0da0b5971929b105a0d3b86e1e837f8e12434bf4ecc0efae3859d2d21da6a',
+# Persisted GraphQL queries of the Pinterest Analytics Overview page: the
+# daily chart and the top pins list. When Pinterest rebuilds its frontend the
+# hashes may change: copy the new ones from the browser (DevTools -> Network ->
+# analytics.pinterest.com/_/graphql/, field "queryHash"). An empty value
+# (e.g. passed through by docker-compose) keeps the default.
+PINTEREST_ANALYTICS_TIMESERIES_QUERY_HASH = (
+    os.getenv('PINTEREST_ANALYTICS_TIMESERIES_QUERY_HASH', '').strip()
+    or '0aad76c8c04f5a2993fe89dbe439b62400e23844c3fe930bd98480326e566e09'
+)
+PINTEREST_ANALYTICS_TOP_PINS_QUERY_HASH = (
+    os.getenv('PINTEREST_ANALYTICS_TOP_PINS_QUERY_HASH', '').strip()
+    or '49fabac75c818d79000f8290b6bd29c2465bf0509afd8efe6ff0a9072204eb4b'
 )
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 TELEGRAM_ADMIN_CHAT_ID = os.getenv('TELEGRAM_ADMIN_CHAT_ID')
+
+# Dead proxies are replaced by a Proxyma residential proxy: one sticky session
+# (a stable IP) per account. Proxyma credentials come from the reseller API
+# when PROXYMA_API_KEY is set (API KEY in the Proxyma profile header), and
+# from accounts that already use a Proxyma proxy otherwise.
+PROXY_AUTO_REPLACE = os.getenv('PROXY_AUTO_REPLACE', 'True').strip().lower() not in ('0', 'false', 'no', 'off')
+PROXYMA_API_KEY = os.getenv('PROXYMA_API_KEY', '').strip()
+PROXYMA_API_URL = os.getenv('PROXYMA_API_URL', '').strip().rstrip('/') or 'https://api.proxyma1.io'
+# Optional: use only this package (key from the Proxyma dashboard or API).
+PROXYMA_PACKAGE_KEY = os.getenv('PROXYMA_PACKAGE_KEY', '').strip()
+# A new proxy keeps the country of the old one when it is among the countries
+# Proxyma offers (ISO codes, comma separated; empty: any country). Other
+# European countries get GB, the rest PROXYMA_COUNTRY.
+PROXYMA_COUNTRIES = [
+    code.strip().upper()
+    for code in (os.getenv('PROXYMA_COUNTRIES', '').strip() or 'US,GB').split(',')
+    if code.strip()
+]
+PROXYMA_COUNTRY = os.getenv('PROXYMA_COUNTRY', '').strip().upper() or 'US'
+# How long a port of a list created by the service keeps its IP, in seconds
+# (Proxyma: 0 changes the IP on every request).
+PROXYMA_ROTATION_PERIOD = int(os.getenv('PROXYMA_ROTATION_PERIOD', '').strip() or 86400)
+# Every account gets an exit IP of its own. True lets a new proxy use an IP
+# another account already has when there is no free one.
+PROXY_ALLOW_SHARED_IP = os.getenv('PROXY_ALLOW_SHARED_IP', 'False').strip().lower() in ('1', 'true', 'yes', 'on')
 
 # Celery Configuration
 CELERY_BROKER_URL = os.getenv('REDIS_URL', 'redis://localhost:6379/0')
@@ -173,6 +204,10 @@ CELERY_BEAT_SCHEDULE = {
     'refresh-account-stats-daily': {
         'task': 'pinterest_app.tasks.refresh_all_accounts_stats_task',
         'schedule': crontab(hour=1, minute=0),
+    },
+    'check-account-proxies': {
+        'task': 'pinterest_app.tasks.check_all_account_proxies_task',
+        'schedule': crontab(minute='*/30'),
     },
     # The health monitor itself runs as `manage.py monitor_system_health`.
     'celery-beat-heartbeat': {

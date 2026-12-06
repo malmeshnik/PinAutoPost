@@ -649,3 +649,173 @@ msgstr "Оновити всі"
 
 msgid "Loading…"
 msgstr "Завантаження…"
+
+msgid "Statistics updated at"
+msgstr "Статистику оновлено"
+
+msgid "Date"
+msgstr "Дата"
+
+msgid "Pin clicks"
+msgstr "Кліки на пін"
+
+msgid "Final"
+msgstr "Остаточні"
+
+msgid "Daily statistics"
+msgstr "Статистика по днях"
+
+msgid "Pins"
+msgstr "Піни"
+
+msgid "Fetched at"
+msgstr "Завантажено"
+
+msgid "Pin statistics"
+msgstr "Статистика пінів"
+
+msgid "Enter the dates as YYYY-MM-DD."
+msgstr "Введіть дати у форматі РРРР-ММ-ДД."
+
+msgid "The start date must not be after the end date."
+msgstr "Дата початку не може бути пізніше дати кінця."
+
+msgid "%(days)s d"
+msgstr "%(days)s дн."
+
+msgid "Statistics updated: {} days loaded."
+msgstr "Статистику оновлено: завантажено днів — {}."
+
+msgid "Could not load pin statistics: {}"
+msgstr "Не вдалося завантажити статистику пінів: {}"
+
+msgid "Pin statistics loaded: {} pins."
+msgstr "Статистику пінів завантажено: пінів — {}."
+
+msgid "From"
+msgstr "З"
+
+msgid "To"
+msgstr "По"
+
+msgid "Show"
+msgstr "Показати"
+
+msgid "compared with"
+msgstr "порівняння з"
+
+msgid "Showing the last 30 days."
+msgstr "Показано останні 30 днів."
+
+msgid "By day"
+msgstr "По днях"
+
+msgid "max"
+msgstr "макс."
+
+msgid "No data for this period yet."
+msgstr "За цей період даних поки немає."
+
+msgid "%(loaded)s of %(total)s accounts have data for this period"
+msgstr "Дані за період є в %(loaded)s з %(total)s акаунтів"
+
+msgid "Added"
+msgstr "Додано"
+
+msgid "statistics updated"
+msgstr "статистику оновлено"
+
+msgid "Top pins"
+msgstr "Найкращі піни"
+
+msgid "Not loaded for this period yet"
+msgstr "За цей період ще не завантажені"
+
+msgid "Reload pins"
+msgstr "Оновити піни"
+
+msgid "Load pins for this period"
+msgstr "Завантажити піни за цей період"
+
+msgid "Created"
+msgstr "Створено"
+
+msgid "Engagements divided by impressions"
+msgstr "Взаємодії, поділені на покази"
+
+msgid "Engagement rate"
+msgstr "Рівень взаємодії"
+
+msgid "Pinterest has no pin statistics for this period."
+msgstr "Pinterest не має статистики пінів за цей період."
+
+msgid "Top pins are loaded automatically for the last 30 days. For another period press “Load pins for this period”."
+msgstr "Найкращі піни завантажуються автоматично за останні 30 днів. Для іншого періоду натисніть «Завантажити піни за цей період»."
+
+msgid "%(counter)s day"
+msgid_plural "%(counter)s days"
+msgstr[0] "%(counter)s день"
+msgstr[1] "%(counter)s дні"
+msgstr[2] "%(counter)s днів"
+msgstr[3] "%(counter)s дня"
+
+msgid "%(counter)s pin · loaded %(time)s"
+msgid_plural "%(counter)s pins · loaded %(time)s"
+msgstr[0] "%(counter)s пін · завантажено %(time)s"
+msgstr[1] "%(counter)s піни · завантажено %(time)s"
+msgstr[2] "%(counter)s пінів · завантажено %(time)s"
+msgstr[3] "%(counter)s піна · завантажено %(time)s"
+
+msgid "Proxy checked at"
+msgstr "Проксі перевірено"
+
+msgid "Proxy error"
+msgstr "Помилка проксі"
+
+msgid "Proxy replaced at"
+msgstr "Проксі замінено"
+
+msgid "Proxy status"
+msgstr "Стан проксі"
+
+msgid "Not working"
+msgstr "Не працює"
+
+msgid "checked"
+msgstr "перевірено"
+
+msgid "replaced"
+msgstr "замінено"
+
+msgid "Check proxies (replace dead ones)"
+msgstr "Перевірити проксі (замінити непрацюючі)"
+
+msgid "Proxy check started for {} account(s). Dead proxies are replaced with Proxyma ones."
+msgstr "Перевірку проксі запущено для акаунтів: {}. Непрацюючі проксі буде замінено на Proxyma."
+
+msgid "Proxy IP"
+msgstr "IP проксі"
+
+msgid "Proxy country"
+msgstr "Країна проксі"
+
+msgid "shared with %(count)s other account(s)"
+msgstr "спільний ще з %(count)s акаунт(ами)"
+
+msgid "%(value)sK"
+msgstr "%(value)s тис."
+
+msgid "%(value)sM"
+msgstr "%(value)s млн"
+
+msgid "for the period"
+msgstr "за період"
+
+msgid "average"
+msgstr "в середньому"
+
+msgid "per day"
+msgstr "на день"
+
+msgid "Show as table"
+msgstr "Показати таблицею"

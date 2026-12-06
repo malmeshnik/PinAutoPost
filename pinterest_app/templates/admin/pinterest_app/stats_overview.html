@@ -15,20 +15,19 @@
     <header class="pap-head">
         <div>
             <h1>{% translate "Account statistics" %}</h1>
-            <p>{% blocktranslate with days=stats.period_days start=stats.period_start|date:"j E" end=stats.period_end|date:"j E Y" %}Last {{ days }} days · {{ start }} – {{ end }}{% endblocktranslate %}</p>
+            <p>{% blocktranslate with loaded=stats.accounts_with_data total=stats.accounts_total %}{{ loaded }} of {{ total }} accounts have data for this period{% endblocktranslate %}</p>
         </div>
-        <div class="pap-actions">
-            <span class="pap-pill pap-pill--good"><span class="material-symbols-outlined">monitoring</span>{% blocktranslate with loaded=stats.accounts_with_stats total=stats.accounts_total %}{{ loaded }} of {{ total }} accounts loaded{% endblocktranslate %}</span>
-            {% if can_refresh and stats.accounts_total %}
-            <form method="post">
-                {% csrf_token %}
-                <button type="submit" class="pap-btn"><span class="material-symbols-outlined">refresh</span>{% translate "Refresh all" %}</button>
-            </form>
-            {% endif %}
-        </div>
+        {% if can_refresh and stats.accounts_total %}
+        <form method="post" class="pap-actions">
+            {% csrf_token %}
+            <button type="submit" class="pap-btn"><span class="material-symbols-outlined">refresh</span>{% translate "Refresh all" %}</button>
+        </form>
+        {% endif %}
     </header>
 
-    <section class="pap-kpis" aria-label="{% translate 'Totals for all accounts' %}">
+    {% include "admin/pinterest_app/_stats_period.html" %}
+
+    <section class="pap-kpis pap-kpis--5" aria-label="{% translate 'Totals for all accounts' %}">
         {% for metric in stats.totals %}
         <div class="pap-card pap-tile">
             <span class="pap-tile__label"><span class="material-symbols-outlined">{{ metric.icon }}</span>{{ metric.label }}</span>
@@ -40,6 +39,8 @@
         </div>
         {% endfor %}
     </section>
+
+    {% include "admin/pinterest_app/_stats_chart.html" %}
 
     {% if stats.accounts_with_errors %}
     <div class="pap-notice pap-notice--critical pap-notice--standalone">
@@ -58,8 +59,11 @@
             <table class="pap-table">
                 <thead>
                     <tr>
-                        <th>{% translate "Account" %}</th>
-                        {% for metric in stats.totals %}<th class="pap-right">{{ metric.label }}</th>{% endfor %}
+                        <th><a class="pap-sort{% if stats.sort_links.name.active %} pap-sort--active{% endif %}" href="{{ stats.sort_links.name.url }}">{% translate "Account" %} {{ stats.sort_links.name.arrow }}</a></th>
+                        <th><a class="pap-sort{% if stats.sort_links.created.active %} pap-sort--active{% endif %}" href="{{ stats.sort_links.created.url }}">{% translate "Added" %} {{ stats.sort_links.created.arrow }}</a></th>
+                        {% for link in stats.metric_sort_links %}
+                        <th class="pap-right"><a class="pap-sort{% if link.active %} pap-sort--active{% endif %}" href="{{ link.url }}">{{ link.label }} {{ link.arrow }}</a></th>
+                        {% endfor %}
                         <th>{% translate "Updated" %}</th>
                         <th></th>
                     </tr>
@@ -72,13 +76,14 @@
                             {% if not row.account.is_active %}<div class="pap-muted" style="font-size:12px">{% translate "inactive" %}</div>{% endif %}
                             {% if row.error %}<div class="pap-error-text" title="{{ row.error }}">{{ row.error|truncatechars:70 }}</div>{% endif %}
                         </td>
+                        <td class="pap-num">{{ row.account.created_at|date:"d.m.Y" }}</td>
                         {% for metric in row.metrics %}
                         <td class="pap-right">
                             <div class="pap-cell-num">{{ metric.value }}</div>
                             {% if metric.delta %}<div class="pap-cell-sub"><span class="pap-delta pap-delta--{{ metric.delta.tone }}">{{ metric.delta.text }}</span></div>{% endif %}
                         </td>
                         {% endfor %}
-                        <td class="pap-num">{% if row.snapshot %}{{ row.snapshot.created_at|date:"d.m H:i" }}{% else %}{% translate "Not loaded yet" %}{% endif %}</td>
+                        <td class="pap-num">{% if row.account.stats_updated_at %}{{ row.account.stats_updated_at|date:"d.m H:i" }}{% else %}{% translate "Not loaded yet" %}{% endif %}</td>
                         <td class="pap-right"><a class="pap-btn pap-btn--ghost pap-btn--sm" href="{{ row.url }}">{% translate "Details" %} →</a></td>
                     </tr>
                     {% endfor %}
